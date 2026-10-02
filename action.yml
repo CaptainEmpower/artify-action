@@ -12,9 +12,9 @@ inputs:
     description: 'Base URL of the Artify registry for your tenant, e.g. https://acme.artify.dev'
     required: true
   audience:
-    description: 'OIDC audience to request. Must match the server GITHUB_OIDC_AUDIENCE.'
+    description: 'OIDC audience to request. Must match GITHUB_OIDC_AUDIENCE in packages/registry-core (https://artify.monster).'
     required: false
-    default: 'https://artify.dev'
+    default: 'https://artify.monster'
   scope:
     description: 'npm scope (e.g. @acme) for a scoped registry. npm only, optional.'
     required: false

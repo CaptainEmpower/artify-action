@@ -3,7 +3,7 @@
 Authenticate to Artify registries from GitHub Actions using a **short-lived
 GitHub OIDC token** instead of a long-lived `ARTIFY_TOKEN` secret.
 
-The action mints an OIDC token (audience `https://artify.dev` by default),
+The action mints an OIDC token (audience `https://artify.monster` by default),
 exports it as `ARTIFY_TOKEN`, and configures the chosen registry CLI. Artify
 verifies the token server-side and maps the repository to a tenant via the
 central trust policy (no stored secret involved).
@@ -61,7 +61,7 @@ steps:
 | -------------- | -------- | -------------------- | ------------------------------------------------------------ |
 | `ecosystem`    | yes      | —                    | `npm` \| `pypi` \| `cargo` \| `maven` \| `docker` \| `generic` |
 | `registry-url` | yes      | —                    | Your tenant base URL, e.g. `https://acme.artify.dev`         |
-| `audience`     | no       | `https://artify.dev` | Must match the server's `GITHUB_OIDC_AUDIENCE`               |
+| `audience`     | no       | `https://artify.monster` | Must match `GITHUB_OIDC_AUDIENCE` in `registry-core`         |
 | `scope`        | no       | —                    | npm scope (e.g. `@acme`) for a scoped registry               |
 
 ## Output
