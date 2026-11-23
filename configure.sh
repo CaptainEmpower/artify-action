@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+#
+# Configures a registry client for artify-setup. Called by action.yml; kept as a
+# script so tests can run it with fixed inputs (see test.sh).
+#
+# Inputs (environment):
+#   ECOSYSTEM     npm | pypi | cargo | maven | docker | generic
+#   REGISTRY_URL  the registry base URL (see LAYOUT)
+#   LAYOUT        subdomain (default) | path-prefix
+#   NPM_SCOPE     optional npm scope, e.g. @acme
+#   ARTIFY_TOKEN  the credential to configure
+#   HOME, GITHUB_ENV
+#
+# Layouts:
+#   subdomain    One host per ecosystem, the registry at its root. This is how
+#                artify.monster is deployed: https://npm.artify.monster,
+#                https://cargo.artify.monster, https://pypi.artify.monster,
+#                https://maven.artify.monster (scripts/artify-registry-setup.sh
+#                verifies them against the live services).
+#   path-prefix  One base URL with /npm/, /pypi/, /cargo/, /maven/ under it, as
+#                api-gateway's tenant-scoped routes (/t/:tenant/<ecosystem>/*) lay
+#                them out. Pass the base, e.g. https://api.example/t/acme.
+set -euo pipefail
+
+: "${ECOSYSTEM:?ECOSYSTEM is required}"
+: "${REGISTRY_URL:?REGISTRY_URL is required}"
+: "${ARTIFY_TOKEN:?ARTIFY_TOKEN is required}"
+LAYOUT="${LAYOUT:-subdomain}"
+NPM_SCOPE="${NPM_SCOPE:-}"
+
+die() { echo "::error::artify-setup: $*" >&2; exit 1; }
+
+case "$REGISTRY_URL" in
+  https://*|http://*) ;;
+  *) die "registry-url must start with https:// (got '$REGISTRY_URL')" ;;
+esac
+case "$ARTIFY_TOKEN" in
+  *$'\n'*|*$'\r'*) die "the token contains a line break" ;;
+esac
+
+base="${REGISTRY_URL%/}"                     # no trailing slash
+host_and_path="${base#*://}"                 # npm keys auth on host + path
+host="${host_and_path%%/*}"
+
+# The URL a client should use for an ecosystem under the chosen layout.
+ecosystem_url() {
+  case "$LAYOUT" in
+    subdomain) printf '%s/' "$base" ;;
+    path-prefix) printf '%s/%s/' "$base" "$1" ;;
+    *) die "unknown layout '$LAYOUT' (expected subdomain or path-prefix)" ;;
+  esac
+}
+
+case "$ECOSYSTEM" in
+  npm)
+    if [ -n "$NPM_SCOPE" ]; then
+      case "$NPM_SCOPE" in @?*) ;; *) die "scope must look like @name (got '$NPM_SCOPE')" ;; esac
+    fi
+    url="$(ecosystem_url npm)"
+    {
+      if [ -n "$NPM_SCOPE" ]; then
+        echo "${NPM_SCOPE}:registry=${url}"
+      else
+        echo "registry=${url}"
+      fi
+      echo "//${url#*://}:_authToken=${ARTIFY_TOKEN}"
+    } >> "$HOME/.npmrc"
+    chmod 600 "$HOME/.npmrc"
+    ;;
+  pypi)
+    # twine reads these; the password is the token (username __token__).
+    {
+      echo "TWINE_USERNAME=__token__"
+      echo "TWINE_PASSWORD=${ARTIFY_TOKEN}"
+      echo "TWINE_REPOSITORY_URL=$(ecosystem_url pypi)legacy/"
+    } >> "$GITHUB_ENV"
+    ;;
+  cargo)
+    mkdir -p "$HOME/.cargo"
+    {
+      echo "[registries.artify]"
+      echo "index = \"sparse+$(ecosystem_url cargo)\""
+    } >> "$HOME/.cargo/config.toml"
+    echo "CARGO_REGISTRIES_ARTIFY_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
+    ;;
+  maven)
+    # Consumed by a settings.xml using these env placeholders.
+    echo "ARTIFY_MAVEN_URL=$(ecosystem_url maven)" >> "$GITHUB_ENV"
+    echo "ARTIFY_MAVEN_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
+    ;;
+  docker)
+    printf '%s' "${ARTIFY_TOKEN}" | docker login "${host}" -u oidc --password-stdin
+    ;;
+  generic)
+    echo "ARTIFY_REGISTRY_URL=${base}" >> "$GITHUB_ENV"
+    ;;
+  *)
+    die "unknown ecosystem '$ECOSYSTEM' (expected npm, pypi, cargo, maven, docker or generic)"
+    ;;
+esac
+
+echo "::notice::Configured ${ECOSYSTEM} client for ${base} (${LAYOUT} layout) using GitHub OIDC"

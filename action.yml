@@ -9,8 +9,17 @@ inputs:
     description: 'Registry ecosystem: npm | pypi | cargo | maven | docker | generic'
     required: true
   registry-url:
-    description: 'Base URL of the Artify registry for your tenant, e.g. https://acme.artify.dev'
+    description: >-
+      Base URL of the Artify registry. With layout=subdomain (default), the ecosystem's own host,
+      e.g. https://npm.artify.monster or https://cargo.artify.monster. With layout=path-prefix,
+      the base the /npm/, /pypi/, /cargo/, /maven/ paths hang off, e.g. https://api.example/t/acme.
     required: true
+  layout:
+    description: >-
+      'subdomain' (default): the registry is served at the root of registry-url, as on
+      artify.monster. 'path-prefix': registry-url/<ecosystem>/ (api-gateway tenant routes).
+    required: false
+    default: 'subdomain'
   audience:
     description: 'OIDC audience to request. Must match GITHUB_OIDC_AUDIENCE in packages/registry-core (https://artify.monster).'
     required: false
@@ -29,7 +38,8 @@ inputs:
   exchange-url:
     description: >-
       Full URL of the registry's OIDC exchange endpoint (token-mode=exchange).
-      Defaults to <registry-url>/-/oidc/token; override if your routing differs.
+      Defaults to <registry-url>/-/oidc/token, which is right for layout=subdomain; set it for
+      layout=path-prefix or other routing.
     required: false
     default: ''
 
@@ -88,47 +98,6 @@ runs:
       env:
         ECOSYSTEM: ${{ inputs.ecosystem }}
         REGISTRY_URL: ${{ inputs.registry-url }}
+        LAYOUT: ${{ inputs.layout }}
         NPM_SCOPE: ${{ inputs.scope }}
-      run: |
-        set -euo pipefail
-        host="$(printf '%s' "$REGISTRY_URL" | sed -E 's#^https?://##; s#/.*$##')"
-        case "$ECOSYSTEM" in
-          npm)
-            {
-              if [ -n "${NPM_SCOPE:-}" ]; then
-                echo "${NPM_SCOPE}:registry=${REGISTRY_URL}/npm/"
-              else
-                echo "registry=${REGISTRY_URL}/npm/"
-              fi
-              echo "//${host}/npm/:_authToken=${ARTIFY_TOKEN}"
-            } >> "$HOME/.npmrc"
-            ;;
-          pypi)
-            # twine reads these; password is the OIDC token (username __token__).
-            {
-              echo "TWINE_USERNAME=__token__"
-              echo "TWINE_PASSWORD=${ARTIFY_TOKEN}"
-              echo "TWINE_REPOSITORY_URL=${REGISTRY_URL}/pypi/legacy/"
-            } >> "$GITHUB_ENV"
-            ;;
-          cargo)
-            mkdir -p "$HOME/.cargo"
-            {
-              echo "[registries.artify]"
-              echo "index = \"sparse+${REGISTRY_URL}/cargo/index/\""
-            } >> "$HOME/.cargo/config.toml"
-            echo "CARGO_REGISTRIES_ARTIFY_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
-            ;;
-          maven)
-            # Consumed by a settings.xml using these env placeholders.
-            echo "ARTIFY_MAVEN_URL=${REGISTRY_URL}/maven/" >> "$GITHUB_ENV"
-            echo "ARTIFY_MAVEN_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
-            ;;
-          docker)
-            echo "${ARTIFY_TOKEN}" | docker login "${host}" -u oidc --password-stdin
-            ;;
-          generic|*)
-            echo "ARTIFY_REGISTRY_URL=${REGISTRY_URL}" >> "$GITHUB_ENV"
-            ;;
-        esac
-        echo "::notice::Configured ${ECOSYSTEM} client for ${REGISTRY_URL} using GitHub OIDC"
+      run: bash "$GITHUB_ACTION_PATH/configure.sh"

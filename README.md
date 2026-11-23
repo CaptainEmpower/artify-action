@@ -17,6 +17,18 @@ central trust policy (no stored secret involved).
 
 ## Usage
 
+On artify.monster every ecosystem has its own host and the registry is served at
+its root, so `registry-url` is that host (the default `layout: subdomain`):
+
+| Ecosystem | `registry-url`                  | What the action configures                                  |
+| --------- | ------------------------------- | ----------------------------------------------------------- |
+| npm       | `https://npm.artify.monster`    | `.npmrc`: `<scope>:registry=https://npm.artify.monster/` + auth |
+| pypi      | `https://pypi.artify.monster`   | `TWINE_REPOSITORY_URL=https://pypi.artify.monster/legacy/`  |
+| cargo     | `https://cargo.artify.monster`  | `index = "sparse+https://cargo.artify.monster/"`            |
+| maven     | `https://maven.artify.monster`  | `ARTIFY_MAVEN_URL=https://maven.artify.monster/`            |
+| docker    | the registry host               | `docker login <host>`                                       |
+| generic   | any base URL                    | `ARTIFY_REGISTRY_URL`                                       |
+
 ```yaml
 permissions:
   id-token: write   # required to mint the OIDC token
@@ -29,40 +41,45 @@ steps:
   - uses: ./.github/actions/artify-setup
     with:
       ecosystem: npm
-      registry-url: https://acme.artify.dev
+      registry-url: https://npm.artify.monster
       scope: '@acme'          # optional, for a scoped registry
+      token-mode: exchange    # recommended for publishing: outlives the JWT
   - run: npm publish
 
   # PyPI (twine)
   - uses: ./.github/actions/artify-setup
     with:
       ecosystem: pypi
-      registry-url: https://acme.artify.dev
+      registry-url: https://pypi.artify.monster
   - run: twine upload dist/*  # uses TWINE_* env exported by the action
 
   # Cargo
   - uses: ./.github/actions/artify-setup
     with:
       ecosystem: cargo
-      registry-url: https://acme.artify.dev
+      registry-url: https://cargo.artify.monster
   - run: cargo publish --registry artify
-
-  # Docker / OCI
-  - uses: ./.github/actions/artify-setup
-    with:
-      ecosystem: docker
-      registry-url: https://acme.artify.dev
-  - run: docker push acme.artify.dev/my-image:latest
 ```
+
+For a deployment that serves every ecosystem under one base URL instead
+(api-gateway's tenant routes, `/t/:tenant/<ecosystem>/*`), pass that base with
+`layout: path-prefix`; the action then appends `/npm/`, `/pypi/`, `/cargo/` or
+`/maven/`. Set `exchange-url` explicitly in that layout.
 
 ## Inputs
 
-| Input          | Required | Default              | Notes                                                        |
-| -------------- | -------- | -------------------- | ------------------------------------------------------------ |
-| `ecosystem`    | yes      | —                    | `npm` \| `pypi` \| `cargo` \| `maven` \| `docker` \| `generic` |
-| `registry-url` | yes      | —                    | Your tenant base URL, e.g. `https://acme.artify.dev`         |
-| `audience`     | no       | `https://artify.monster` | Must match `GITHUB_OIDC_AUDIENCE` in `registry-core`         |
-| `scope`        | no       | —                    | npm scope (e.g. `@acme`) for a scoped registry               |
+| Input          | Required | Default                  | Notes                                                          |
+| -------------- | -------- | ------------------------ | -------------------------------------------------------------- |
+| `ecosystem`    | yes      | —                        | `npm` \| `pypi` \| `cargo` \| `maven` \| `docker` \| `generic` |
+| `registry-url` | yes      | —                        | The ecosystem's host, e.g. `https://npm.artify.monster`        |
+| `layout`       | no       | `subdomain`              | `subdomain` \| `path-prefix` (see above)                        |
+| `audience`     | no       | `https://artify.monster` | Must match `GITHUB_OIDC_AUDIENCE` in `registry-core`           |
+| `scope`        | no       | —                        | npm scope (e.g. `@acme`) for a scoped registry                 |
+| `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque token, ADR-0080)       |
+| `exchange-url` | no       | `<registry-url>/-/oidc/token` | Override for `layout: path-prefix` or other routing       |
+
+The configuration step lives in `configure.sh`; `test.sh` checks what it writes
+for every ecosystem and layout (`just test-artify-setup`, and CI on changes).
 
 ## Output
 
