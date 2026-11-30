@@ -82,6 +82,10 @@ case "$ECOSYSTEM" in
       echo "index = \"sparse+$(ecosystem_url cargo)\""
     } >> "$HOME/.cargo/config.toml"
     echo "CARGO_REGISTRIES_ARTIFY_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
+    # The registry is auth-required (its config.json), and cargo then sends a token
+    # only through a configured credential provider. Set by environment, so no
+    # second [registry] table lands in a config.toml that already has one.
+    echo "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token" >> "$GITHUB_ENV"
     ;;
   maven)
     # Consumed by a settings.xml using these env placeholders.

@@ -71,7 +71,8 @@ t_cargo_subdomain() {
   run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster &&
     expect_file "$sandbox/.cargo/config.toml" '[registries.artify]
 index = "sparse+https://cargo.artify.monster/"' &&
-    expect_file "$sandbox/github_env" "CARGO_REGISTRIES_ARTIFY_TOKEN=tok123"
+    expect_file "$sandbox/github_env" "CARGO_REGISTRIES_ARTIFY_TOKEN=tok123
+CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token"
 }
 t_cargo_path_prefix() {
   run 0 ECOSYSTEM=cargo REGISTRY_URL=https://api.example/t/acme LAYOUT=path-prefix &&

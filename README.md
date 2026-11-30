@@ -11,9 +11,10 @@ central trust policy (no stored secret involved).
 ## Prerequisites
 
 1. The workflow must grant `permissions: id-token: write`.
-2. An admin must register a trust binding for your repository in Artify
-   (repository → tenant + scopes). Without a binding the registry returns 401
-   (fail closed).
+2. The repository's GitHub organization is linked to the tenant (an owner, once),
+   and the repository is bound to it with scopes (an owner or admin). Both are on
+   the console's GitHub & CI page; `docs/deployment/REGISTRY_CI_OIDC.md` has every
+   way. Without a binding the registry returns 401 (fail closed).
 
 ## Usage
 
@@ -24,7 +25,7 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | --------- | ------------------------------- | ----------------------------------------------------------- |
 | npm       | `https://npm.artify.monster`    | `.npmrc`: `<scope>:registry=https://npm.artify.monster/` + auth |
 | pypi      | `https://pypi.artify.monster`   | `TWINE_REPOSITORY_URL=https://pypi.artify.monster/legacy/`  |
-| cargo     | `https://cargo.artify.monster`  | `index = "sparse+https://cargo.artify.monster/"`            |
+| cargo     | `https://cargo.artify.monster`  | `index = "sparse+https://cargo.artify.monster/"`, the token and the `cargo:token` credential provider |
 | maven     | `https://maven.artify.monster`  | `ARTIFY_MAVEN_URL=https://maven.artify.monster/`            |
 | docker    | the registry host               | `docker login <host>`                                       |
 | generic   | any base URL                    | `ARTIFY_REGISTRY_URL`                                       |
