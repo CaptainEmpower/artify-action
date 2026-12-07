@@ -1,0 +1,30 @@
+name: test
+
+# Runs test.sh: the exchange body request.sh builds and the client
+# configuration configure.sh writes, for every ecosystem, layout and token input.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test.sh
+    # Same runner selection as artify. On a public repository, check that the
+    # org's runner group does not hand fork pull requests a self-hosted runner.
+    runs-on: ${{ vars.CI_RUNNER_DEFAULT || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: bash test.sh
