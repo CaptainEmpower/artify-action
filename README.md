@@ -1,4 +1,4 @@
-# `artify-setup`
+# artify-action
 
 Authenticate to Artify registries from GitHub Actions using a **short-lived
 GitHub OIDC token** instead of a long-lived `ARTIFY_TOKEN` secret.
@@ -13,20 +13,17 @@ central trust policy (no stored secret involved).
 1. The workflow must grant `permissions: id-token: write`.
 2. The repository's GitHub organization is linked to the tenant (an owner, once),
    and the repository is bound to it with scopes (an owner or admin). Both are on
-   the console's GitHub & CI page; `docs/deployment/REGISTRY_CI_OIDC.md` has every
-   way. Without a binding the registry returns 401 (fail closed).
+   the Artify console's **GitHub & CI** page. Without a binding the registry
+   returns 401 (fail closed).
 
-## Using it from another repository
+## Referencing it
 
-Reference it at a pinned commit instead of copying it:
+Pin a full commit SHA, not a branch or tag: the action handles a credential, and
+a SHA is the only reference that cannot be moved under you.
 
 ```yaml
-- uses: CaptainEmpower/artify/.github/actions/artify-setup@<commit-sha>
+- uses: CaptainEmpower/artify-action@<commit-sha>
 ```
-
-`artify` is private, so this works only if this repository's **Settings → Actions
-→ General → Access** allows repositories in the organization. Pin a full commit
-SHA, not `@main`: the action handles a credential.
 
 ## Usage
 
@@ -51,7 +48,7 @@ steps:
   - uses: actions/checkout@v4
 
   # npm
-  - uses: ./.github/actions/artify-setup
+  - uses: CaptainEmpower/artify-action@<commit-sha>
     with:
       ecosystem: npm
       registry-url: https://npm.artify.monster
@@ -60,14 +57,14 @@ steps:
   - run: npm publish
 
   # PyPI (twine)
-  - uses: ./.github/actions/artify-setup
+  - uses: CaptainEmpower/artify-action@<commit-sha>
     with:
       ecosystem: pypi
       registry-url: https://pypi.artify.monster
   - run: twine upload dist/*  # uses TWINE_* env exported by the action
 
   # Cargo
-  - uses: ./.github/actions/artify-setup
+  - uses: CaptainEmpower/artify-action@<commit-sha>
     with:
       ecosystem: cargo
       registry-url: https://cargo.artify.monster
@@ -80,7 +77,7 @@ A job that only installs needs no more than `packages:read`, so ask for that:
 the exchange may only narrow what the binding grants.
 
 ```yaml
-  - uses: CaptainEmpower/artify/.github/actions/artify-setup@<commit-sha>
+  - uses: CaptainEmpower/artify-action@<commit-sha>
     with:
       ecosystem: cargo
       registry-url: https://cargo.artify.monster
@@ -95,7 +92,7 @@ only a step output, and the step below is the one that names it:
 
 ```yaml
   - id: publish-token
-    uses: CaptainEmpower/artify/.github/actions/artify-setup@<commit-sha>
+    uses: CaptainEmpower/artify-action@<commit-sha>
     with:
       ecosystem: cargo
       registry-url: https://cargo.artify.monster
@@ -117,7 +114,7 @@ and so can a step that is handed it. What `export: false` removes is the token
 being in every step's environment, and in package scripts, by default.
 
 For a deployment that serves every ecosystem under one base URL instead
-(api-gateway's tenant routes, `/t/:tenant/<ecosystem>/*`), pass that base with
+(tenant routes such as `/t/<tenant>/<ecosystem>/*`), pass that base with
 `layout: path-prefix`; the action then appends `/npm/`, `/pypi/`, `/cargo/` or
 `/maven/`. Set `exchange-url` explicitly in that layout.
 
@@ -128,9 +125,9 @@ For a deployment that serves every ecosystem under one base URL instead
 | `ecosystem`    | yes      | —                        | `npm` \| `pypi` \| `cargo` \| `maven` \| `docker` \| `generic` |
 | `registry-url` | yes      | —                        | The ecosystem's host, e.g. `https://npm.artify.monster`        |
 | `layout`       | no       | `subdomain`              | `subdomain` \| `path-prefix` (see above)                        |
-| `audience`     | no       | `https://artify.monster` | Must match `GITHUB_OIDC_AUDIENCE` in `registry-core`           |
+| `audience`     | no       | `https://artify.monster` | Must match the audience the registry accepts                   |
 | `scope`        | no       | —                        | npm scope (e.g. `@acme`) for a scoped registry                 |
-| `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque token, ADR-0080)       |
+| `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque registry token)        |
 | `exchange-url` | no       | `<registry-url>/-/oidc/token` | Override for `layout: path-prefix` or other routing       |
 | `scopes`       | no       | — (binding's full grant) | Exchange only. Comma- or space-separated, e.g. `packages:read` |
 | `ttl-seconds`  | no       | — (server default)       | Exchange only. A positive whole number of seconds with no leading zero; the server may cap it |
@@ -145,7 +142,7 @@ The configuration step lives in `configure.sh`. The token inputs (`token-mode`,
 is minted; client inputs such as `cargo-registry-name` are checked by
 `configure.sh`, which runs only when `export` is true. With `export: false` the
 action configures no client, so those inputs are neither used nor checked. `test.sh` checks what each one writes for every ecosystem, layout
-and token input (`just test-artify-setup`, and CI on changes).
+and token input (`just test`, and CI on every push and pull request).
 
 ## Output
 
@@ -159,4 +156,31 @@ The token is a standard `Bearer`/Basic credential to the registry. Artify's
 shared auth middleware tries GitHub OIDC before API keys for every
 credential-presentation style (npm `Bearer`, Cargo raw token, PyPI/Maven
 Basic-auth password, NuGet `X-API-Key`), so the same token works across
-ecosystems. See ADR-0075 and ADR-0076.
+ecosystems.
+
+## Exchange contract
+
+With `token-mode: exchange` the action calls the registry's token endpoint
+(`<registry-url>/-/oidc/token` by default, or `exchange-url`):
+
+- **Request:** `POST`, `Authorization: Bearer <GitHub OIDC JWT>`,
+  `Content-Type: application/json`, body `{"scopes": [...], "ttl_seconds": N}`.
+  Both fields are optional and sent only when the matching input is set; `{}`
+  asks for the binding's full grant at the server's default lifetime.
+- **Response:** `2xx` with `{"token": "...", "scopes": [...], "expires_in": N, "expires_at": "..."}`.
+  `token` is required; `scopes` and `expires_at` are only logged. Any other
+  status fails the step with the server's message.
+
+The registry decides what is granted: requested scopes can only narrow the trust
+binding, and the lifetime may be capped. A change to this contract on the
+registry side needs a matching release of this action.
+
+## Development
+
+```bash
+just test   # or: bash test.sh
+```
+
+`test.sh` needs bash, coreutils, grep and awk. It checks the exchange body
+`request.sh` builds and the files and environment `configure.sh` writes, for
+every ecosystem, layout and token input.

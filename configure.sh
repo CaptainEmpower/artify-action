@@ -17,11 +17,9 @@
 #   subdomain    One host per ecosystem, the registry at its root. This is how
 #                artify.monster is deployed: https://npm.artify.monster,
 #                https://cargo.artify.monster, https://pypi.artify.monster,
-#                https://maven.artify.monster (scripts/artify-registry-setup.sh
-#                verifies them against the live services).
+#                https://maven.artify.monster.
 #   path-prefix  One base URL with /npm/, /pypi/, /cargo/, /maven/ under it, as
-#                api-gateway's tenant-scoped routes (/t/:tenant/<ecosystem>/*) lay
-#                them out. Pass the base, e.g. https://api.example/t/acme.
+#                tenant-scoped routes (/t/<tenant>/<ecosystem>/*) lay them out. Pass the base, e.g. https://api.example/t/acme.
 set -euo pipefail
 
 : "${ECOSYSTEM:?ECOSYSTEM is required}"

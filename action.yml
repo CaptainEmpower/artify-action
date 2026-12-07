@@ -17,11 +17,11 @@ inputs:
   layout:
     description: >-
       'subdomain' (default): the registry is served at the root of registry-url, as on
-      artify.monster. 'path-prefix': registry-url/<ecosystem>/ (api-gateway tenant routes).
+      artify.monster. 'path-prefix': registry-url/<ecosystem>/ (tenant routes).
     required: false
     default: 'subdomain'
   audience:
-    description: 'OIDC audience to request. Must match GITHUB_OIDC_AUDIENCE in packages/registry-core (https://artify.monster).'
+    description: 'OIDC audience to request. Must match the audience the registry accepts (https://artify.monster on artify.monster).'
     required: false
     default: 'https://artify.monster'
   scope:
@@ -31,7 +31,7 @@ inputs:
   token-mode:
     description: >-
       'direct' (default): use the GitHub OIDC JWT as the registry credential.
-      'exchange': trade it for a short-lived OPAQUE registry token (ADR-0080) —
+      'exchange': trade it for a short-lived OPAQUE registry token —
       for CLIs that can't carry the JWT directly.
     required: false
     default: 'direct'

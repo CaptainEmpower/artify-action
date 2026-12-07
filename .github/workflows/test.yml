@@ -1,0 +1,32 @@
+name: test
+
+# Runs test.sh: the exchange body request.sh builds and the client
+# configuration configure.sh writes, for every ecosystem, layout and token input.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test.sh
+    # A pull request from a fork runs code nobody here has reviewed, so it never
+    # gets the organization's runner (vars.CI_RUNNER_DEFAULT, which may be
+    # self-hosted): it runs on a GitHub-hosted one. Pushes and pull requests from
+    # branches of this repository use the organization's runner.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER_DEFAULT || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: bash test.sh

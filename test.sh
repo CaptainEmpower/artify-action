@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Tests configure.sh: runs it with fixed inputs in a throwaway HOME/GITHUB_ENV and
-# checks the client configuration it writes. Run: bash .github/actions/artify-setup/test.sh
+# Tests request.sh and configure.sh: runs each with fixed inputs in a throwaway
+# HOME/GITHUB_ENV and checks the exchange body request.sh builds and the client
+# configuration configure.sh writes. Run: just test (or bash test.sh)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -219,6 +220,14 @@ t_request_rejects_an_unknown_token_mode() {
 }
 t_request_rejects_an_export_that_is_not_a_boolean() {
   request 1 EXPORT=yes && grep -q "export must be" "$sandbox/stderr"
+}
+
+# The registry verifies CI tokens against this one audience (GITHUB_OIDC_AUDIENCE
+# in artify's registry-core, which pins the same literal in its own test). The
+# repositories cannot read each other in CI, so a change here needs both.
+t_action_requests_the_audience_the_registry_accepts() {
+  awk '/^  audience:/{a=1} a && /^    default:/{print; exit}' "$here/action.yml" \
+    | grep -qx "    default: 'https://artify.monster'"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do check "${t#t_}" "$t"; done
