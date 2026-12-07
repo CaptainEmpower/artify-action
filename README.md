@@ -167,7 +167,7 @@ With `token-mode: exchange` the action calls the registry's token endpoint
   `Content-Type: application/json`, body `{"scopes": [...], "ttl_seconds": N}`.
   Both fields are optional and sent only when the matching input is set; `{}`
   asks for the binding's full grant at the server's default lifetime.
-- **Response:** `2xx` with `{"token": "...", "scopes": [...], "expires_at": "..."}`.
+- **Response:** `2xx` with `{"token": "...", "scopes": [...], "expires_in": N, "expires_at": "..."}`.
   `token` is required; `scopes` and `expires_at` are only logged. Any other
   status fails the step with the server's message.
 

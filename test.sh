@@ -221,6 +221,14 @@ t_request_rejects_an_export_that_is_not_a_boolean() {
   request 1 EXPORT=yes && grep -q "export must be" "$sandbox/stderr"
 }
 
+# The registry verifies CI tokens against this one audience (GITHUB_OIDC_AUDIENCE
+# in artify's registry-core, which pins the same literal in its own test). The
+# repositories cannot read each other in CI, so a change here needs both.
+t_action_requests_the_audience_the_registry_accepts() {
+  awk '/^  audience:/{a=1} a && /^    default:/{print; exit}' "$here/action.yml" \
+    | grep -qx "    default: 'https://artify.monster'"
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do check "${t#t_}" "$t"; done
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
