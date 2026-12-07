@@ -42,26 +42,71 @@ inputs:
       layout=path-prefix or other routing.
     required: false
     default: ''
+  scopes:
+    description: >-
+      Scopes to request, separated by commas or spaces, e.g. 'packages:read'
+      (token-mode=exchange only). The endpoint may only narrow what the trust
+      binding grants, so a write request against a read-only binding fails
+      closed. Empty (default) takes the binding's full grant.
+    required: false
+    default: ''
+  ttl-seconds:
+    description: 'Token lifetime as a positive whole number of seconds with no leading zero, e.g. 600 (token-mode=exchange only). Empty uses the server default; the server may cap it.'
+    required: false
+    default: ''
+  export:
+    description: >-
+      'true' (default): export the token (ARTIFY_TOKEN) and configure the
+      registry client, so every later step in the job can use it. 'false':
+      write nothing to $GITHUB_ENV or client config, and only return the
+      `token` output. Use 'false' for a publish token, so only the step that
+      reads the output holds it.
+    required: false
+    default: 'true'
+  cargo-registry-name:
+    description: >-
+      Cargo registry name (ecosystem=cargo): the [registries.<name>] table and
+      CARGO_REGISTRIES_<NAME>_TOKEN. Match the `registry =` your manifests use.
+    required: false
+    default: 'artify'
 
 outputs:
   token:
-    description: 'The credential exported as ARTIFY_TOKEN (opaque token when token-mode=exchange, else the OIDC JWT).'
+    description: 'The credential: the opaque token when token-mode=exchange, else the OIDC JWT. Masked. Also exported as ARTIFY_TOKEN when export=true.'
     value: ${{ steps.exchange.outputs.token || steps.token.outputs.token }}
 
 runs:
   using: 'composite'
   steps:
+    # Validate the token inputs (token-mode, scopes, ttl-seconds, export) before
+    # minting anything, and build the exchange body. Client inputs such as
+    # cargo-registry-name and scope are checked by configure.sh, after the mint,
+    # and only when export=true: with export=false they are neither used nor
+    # checked.
+    - id: request
+      shell: bash
+      env:
+        TOKEN_MODE: ${{ inputs.token-mode }}
+        SCOPES: ${{ inputs.scopes }}
+        TTL_SECONDS: ${{ inputs.ttl-seconds }}
+        EXPORT: ${{ inputs.export }}
+      run: |
+        out="$(bash "$GITHUB_ACTION_PATH/request.sh")"
+        printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
+
+    # Request an OIDC token bound to the Artify audience. It is an output only:
+    # nothing reaches the environment until the export step below, so in
+    # exchange mode the JWT is never exported.
     - id: token
       uses: actions/github-script@v7
       with:
         script: |
-          // Request an OIDC token bound to the Artify audience and export it.
           const token = await core.getIDToken(${{ toJSON(inputs.audience) }});
           core.setSecret(token);
           core.setOutput('token', token);
-          core.exportVariable('ARTIFY_TOKEN', token);
 
-    # Optional: trade the OIDC JWT for a short-lived opaque registry token.
+    # Optional: trade the OIDC JWT for a short-lived opaque registry token,
+    # narrowed to the requested scopes and lifetime.
     - name: Exchange OIDC token for an opaque registry token
       if: inputs.token-mode == 'exchange'
       id: exchange
@@ -69,20 +114,22 @@ runs:
       env:
         EXCHANGE_URL: ${{ inputs.exchange-url }}
         REGISTRY_URL: ${{ inputs.registry-url }}
+        OIDC_JWT: ${{ steps.token.outputs.token }}
+        EXCHANGE_BODY: ${{ steps.request.outputs.body }}
       with:
         script: |
-          const jwt = process.env.ARTIFY_TOKEN;
+          const jwt = process.env.OIDC_JWT;
           // Build the default via the URL API so a trailing slash on registry-url
           // can't produce a non-canonical `//-/oidc/token` path.
           const exchangeUrl = process.env.EXCHANGE_URL || new URL('/-/oidc/token', process.env.REGISTRY_URL).toString();
           const res = await fetch(exchangeUrl, {
             method: 'POST',
             headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
-            body: '{}',
+            body: process.env.EXCHANGE_BODY || '{}',
           });
           const text = await res.text();
           if (!res.ok) {
-            core.setFailed(`artify-setup: token exchange failed (${res.status}): ${text}`);
+            core.setFailed(`artify-setup: token exchange failed (${res.status}): ${text}. This job needs a trust binding granting the requested scopes to ${process.env.GITHUB_REPOSITORY} for ${process.env.GITHUB_REF}.`);
             return;
           }
           let data;
@@ -90,14 +137,24 @@ runs:
           if (!data.token) { core.setFailed('artify-setup: exchange response missing token'); return; }
           core.setSecret(data.token);
           core.setOutput('token', data.token);
-          core.exportVariable('ARTIFY_TOKEN', data.token);
-          core.info(`artify-setup: exchanged OIDC token for an opaque token (expires ${data.expires_at || 'n/a'})`);
+          const scopes = Array.isArray(data.scopes) ? data.scopes.join(', ') : 'n/a';
+          core.info(`artify-setup: exchanged OIDC token for an opaque token (scopes ${scopes}; expires ${data.expires_at || 'n/a'})`);
 
     - name: Configure registry client
+      # Gate on request.sh's normalized flag, never the raw input, so an explicit
+      # `export: ''` is the default in both places.
+      if: steps.request.outputs.export == 'true'
       shell: bash
       env:
         ECOSYSTEM: ${{ inputs.ecosystem }}
         REGISTRY_URL: ${{ inputs.registry-url }}
         LAYOUT: ${{ inputs.layout }}
         NPM_SCOPE: ${{ inputs.scope }}
-      run: bash "$GITHUB_ACTION_PATH/configure.sh"
+        CARGO_REGISTRY_NAME: ${{ inputs.cargo-registry-name }}
+        ARTIFY_TOKEN: ${{ steps.exchange.outputs.token || steps.token.outputs.token }}
+      # configure.sh validates each client input before it writes any file or
+      # $GITHUB_ENV line, so a bad one fails the step before any token is exported
+      # to later steps. The token is in this step's own env either way.
+      run: |
+        bash "$GITHUB_ACTION_PATH/configure.sh"
+        echo "ARTIFY_TOKEN=$ARTIFY_TOKEN" >> "$GITHUB_ENV"

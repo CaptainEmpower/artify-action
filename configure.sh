@@ -8,6 +8,8 @@
 #   REGISTRY_URL  the registry base URL (see LAYOUT)
 #   LAYOUT        subdomain (default) | path-prefix
 #   NPM_SCOPE     optional npm scope, e.g. @acme
+#   CARGO_REGISTRY_NAME  cargo registry name (default artify): the
+#                 [registries.<name>] table and CARGO_REGISTRIES_<NAME>_TOKEN
 #   ARTIFY_TOKEN  the credential to configure
 #   HOME, GITHUB_ENV
 #
@@ -27,8 +29,16 @@ set -euo pipefail
 : "${ARTIFY_TOKEN:?ARTIFY_TOKEN is required}"
 LAYOUT="${LAYOUT:-subdomain}"
 NPM_SCOPE="${NPM_SCOPE:-}"
+CARGO_REGISTRY_NAME="${CARGO_REGISTRY_NAME:-artify}"
 
-die() { echo "::error::artify-setup: $*" >&2; exit 1; }
+# Workflow-command escaping (%, CR, LF), so an input echoed in the message can
+# never start a second `::command::` line.
+die() {
+  local m="artify-setup: $*"
+  m="${m//%/%25}"; m="${m//$'\r'/%0D}"; m="${m//$'\n'/%0A}"
+  echo "::error::$m" >&2
+  exit 1
+}
 
 case "$REGISTRY_URL" in
   https://*|http://*) ;;
@@ -76,12 +86,17 @@ case "$ECOSYSTEM" in
     } >> "$GITHUB_ENV"
     ;;
   cargo)
+    case "$CARGO_REGISTRY_NAME" in
+      '' | [!a-z]* | *[!a-z0-9_-]*) die "cargo-registry-name must match [a-z][a-z0-9_-]* (got '$CARGO_REGISTRY_NAME')" ;;
+    esac
+    # Cargo's environment form of a registry name: upper case, '-' as '_'.
+    token_var="CARGO_REGISTRIES_$(printf '%s' "$CARGO_REGISTRY_NAME" | tr 'a-z-' 'A-Z_')_TOKEN"
     mkdir -p "$HOME/.cargo"
     {
-      echo "[registries.artify]"
+      echo "[registries.${CARGO_REGISTRY_NAME}]"
       echo "index = \"sparse+$(ecosystem_url cargo)\""
     } >> "$HOME/.cargo/config.toml"
-    echo "CARGO_REGISTRIES_ARTIFY_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
+    echo "${token_var}=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
     # The registry is auth-required (its config.json), and cargo then sends a token
     # only through a configured credential provider. Set by environment, so no
     # second [registry] table lands in a config.toml that already has one.

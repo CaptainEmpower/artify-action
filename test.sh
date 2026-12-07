@@ -87,18 +87,138 @@ t_generic() {
   run 0 ECOSYSTEM=generic REGISTRY_URL=https://generic.artify.monster/ &&
     expect_file "$sandbox/github_env" "ARTIFY_REGISTRY_URL=https://generic.artify.monster"
 }
+# A rejected input must fail before configure.sh exports anything: no token line
+# (or any line) reaches $GITHUB_ENV for later steps.
+exported_nothing() { [ ! -s "$sandbox/github_env" ]; }
+
 t_rejects_unknown_ecosystem() {
-  run 1 ECOSYSTEM=gradle REGISTRY_URL=https://npm.artify.monster && grep -q "unknown ecosystem" "$sandbox/stderr"
+  run 1 ECOSYSTEM=gradle REGISTRY_URL=https://npm.artify.monster && grep -q "unknown ecosystem" "$sandbox/stderr" && exported_nothing
 }
 t_rejects_unknown_layout() {
   run 1 ECOSYSTEM=npm REGISTRY_URL=https://npm.artify.monster LAYOUT=flat && grep -q "unknown layout" "$sandbox/stderr" &&
-    [ ! -s "$sandbox/.npmrc" ]
+    [ ! -s "$sandbox/.npmrc" ] && exported_nothing
 }
 t_rejects_url_without_scheme() {
-  run 1 ECOSYSTEM=npm REGISTRY_URL=npm.artify.monster && grep -q "must start with https://" "$sandbox/stderr"
+  run 1 ECOSYSTEM=npm REGISTRY_URL=npm.artify.monster && grep -q "must start with https://" "$sandbox/stderr" && exported_nothing
 }
 t_rejects_malformed_scope() {
-  run 1 ECOSYSTEM=npm REGISTRY_URL=https://npm.artify.monster NPM_SCOPE=acme && grep -q "scope must look like" "$sandbox/stderr"
+  run 1 ECOSYSTEM=npm REGISTRY_URL=https://npm.artify.monster NPM_SCOPE=acme && grep -q "scope must look like" "$sandbox/stderr" && exported_nothing
+}
+
+t_configure_error_cannot_inject_a_workflow_command() {
+  run 1 ECOSYSTEM=npm "REGISTRY_URL=npm.artify.monster
+::add-mask::pwn%" &&
+    [ "$(wc -l < "$sandbox/stderr")" -eq 1 ] && grep -q '%0A::add-mask::pwn%25' "$sandbox/stderr" && exported_nothing
+}
+
+t_cargo_registry_name_sets_the_table_and_the_token_variable() {
+  run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster CARGO_REGISTRY_NAME=artify-default &&
+    expect_file "$sandbox/.cargo/config.toml" '[registries.artify-default]
+index = "sparse+https://cargo.artify.monster/"' &&
+    grep -qx 'CARGO_REGISTRIES_ARTIFY_DEFAULT_TOKEN=tok123' "$sandbox/github_env" &&
+    ! grep -q '^CARGO_REGISTRIES_ARTIFY_TOKEN=' "$sandbox/github_env"
+}
+t_rejects_malformed_cargo_registry_name() {
+  run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster 'CARGO_REGISTRY_NAME=Artify]' &&
+    grep -q "cargo-registry-name must match" "$sandbox/stderr" && [ ! -e "$sandbox/.cargo/config.toml" ] &&
+    exported_nothing
+}
+
+# request.sh: input validation and the exchange body.
+# request <expected-exit> VAR=value... ; leaves stdout/stderr in $sandbox
+request() {
+  local expected="$1"; shift
+  sandbox="$(mktemp -d)"
+  local code=0
+  env -i PATH="$PATH" "$@" bash "$here/request.sh" > "$sandbox/stdout" 2> "$sandbox/stderr" || code=$?
+  if [ "$code" != "$expected" ]; then
+    echo "  exit $code, expected $expected; stderr: $(cat "$sandbox/stderr")"
+    return 1
+  fi
+}
+
+t_request_direct_sends_no_body() {
+  request 0 && expect_file "$sandbox/stdout" 'export=true
+body='
+}
+t_request_exchange_without_narrowing_sends_an_empty_object() {
+  request 0 TOKEN_MODE=exchange && expect_file "$sandbox/stdout" 'export=true
+body={}'
+}
+t_request_exchange_narrows_to_the_requested_scope() {
+  request 0 TOKEN_MODE=exchange SCOPES=packages:read && expect_file "$sandbox/stdout" 'export=true
+body={"scopes":["packages:read"]}'
+}
+t_request_exchange_takes_commas_spaces_and_a_ttl() {
+  request 0 TOKEN_MODE=exchange 'SCOPES= packages:read, packages:write ' TTL_SECONDS=600 &&
+    expect_file "$sandbox/stdout" 'export=true
+body={"scopes":["packages:read","packages:write"],"ttl_seconds":600}'
+}
+t_request_rejects_scopes_in_direct_mode() {
+  request 1 SCOPES=packages:read && grep -q "scopes needs token-mode: exchange" "$sandbox/stderr"
+}
+t_request_rejects_a_ttl_in_direct_mode() {
+  request 1 TTL_SECONDS=60 && grep -q "ttl-seconds needs token-mode: exchange" "$sandbox/stderr"
+}
+t_request_rejects_a_scope_that_could_break_the_json() {
+  request 1 TOKEN_MODE=exchange 'SCOPES=packages:read"]' && grep -q "has a character outside" "$sandbox/stderr"
+}
+t_request_rejects_a_scope_without_an_action() {
+  request 1 TOKEN_MODE=exchange SCOPES=packages && grep -q "must look like resource:action" "$sandbox/stderr"
+}
+t_request_never_globs_a_scope_against_the_working_directory() {
+  local cwd; cwd="$(mktemp -d)" && touch "$cwd/x:y" &&
+    sandbox="$(mktemp -d)" &&
+    (cd "$cwd" && env -i PATH="$PATH" TOKEN_MODE=exchange 'SCOPES=*:*' bash "$here/request.sh") > "$sandbox/stdout" &&
+    grep -qx 'body={"scopes":\["\*:\*"\]}' "$sandbox/stdout"
+}
+t_request_keeps_every_line_of_a_multiline_scopes_block() {
+  request 0 TOKEN_MODE=exchange "SCOPES=packages:read
+packages:write, *:read" &&
+    grep -qx 'body={"scopes":\["packages:read","packages:write","\*:read"\]}' "$sandbox/stdout"
+}
+# An input echoed in an error must not start a second workflow command.
+t_request_error_cannot_inject_a_workflow_command() {
+  local v
+  for v in "EXPORT=false
+::add-mask::pwn" "TOKEN_MODE=direct
+::add-mask::pwn" "TTL_SECONDS=5
+::add-mask::pwn"; do
+    request 1 TOKEN_MODE=exchange "$v" || return 1
+    [ "$(wc -l < "$sandbox/stderr")" -eq 1 ] && grep -q '%0A::add-mask::pwn' "$sandbox/stderr" || return 1
+  done
+}
+t_request_rejects_scopes_that_name_no_scope() {
+  local v
+  for v in " " ",," " , 
+"; do
+    request 1 TOKEN_MODE=exchange "SCOPES=$v" && grep -q "scopes names no scope" "$sandbox/stderr" || return 1
+  done
+}
+t_request_ttl_error_names_the_leading_zero_rule() {
+  request 1 TOKEN_MODE=exchange TTL_SECONDS=0600 && grep -q "no leading zero" "$sandbox/stderr"
+}
+t_request_skips_empty_items_between_separators() {
+  request 0 TOKEN_MODE=exchange 'SCOPES=packages:read,,packages:write' &&
+    grep -qx 'body={"scopes":\["packages:read","packages:write"\]}' "$sandbox/stdout"
+}
+t_request_rejects_a_scope_with_an_empty_side() {
+  request 1 TOKEN_MODE=exchange SCOPES=packages: && grep -q "must look like resource:action" "$sandbox/stderr" &&
+    request 1 TOKEN_MODE=exchange SCOPES=:read && request 1 TOKEN_MODE=exchange SCOPES=:: &&
+    request 1 TOKEN_MODE=exchange SCOPES=a:b:c
+}
+t_request_normalizes_an_empty_export_to_true_and_passes_false_through() {
+  request 0 EXPORT= && grep -qx 'export=true' "$sandbox/stdout" &&
+    request 0 TOKEN_MODE=exchange EXPORT=false && grep -qx 'export=false' "$sandbox/stdout"
+}
+t_request_rejects_a_non_numeric_or_zero_ttl() {
+  request 1 TOKEN_MODE=exchange TTL_SECONDS=1h && request 1 TOKEN_MODE=exchange TTL_SECONDS=0
+}
+t_request_rejects_an_unknown_token_mode() {
+  request 1 TOKEN_MODE=jwt && grep -q "unknown token-mode" "$sandbox/stderr"
+}
+t_request_rejects_an_export_that_is_not_a_boolean() {
+  request 1 EXPORT=yes && grep -q "export must be" "$sandbox/stderr"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do check "${t#t_}" "$t"; done

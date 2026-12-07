@@ -16,6 +16,18 @@ central trust policy (no stored secret involved).
    the console's GitHub & CI page; `docs/deployment/REGISTRY_CI_OIDC.md` has every
    way. Without a binding the registry returns 401 (fail closed).
 
+## Using it from another repository
+
+Reference it at a pinned commit instead of copying it:
+
+```yaml
+- uses: CaptainEmpower/artify/.github/actions/artify-setup@<commit-sha>
+```
+
+`artify` is private, so this works only if this repository's **Settings → Actions
+→ General → Access** allows repositories in the organization. Pin a full commit
+SHA, not `@main`: the action handles a credential.
+
 ## Usage
 
 On artify.monster every ecosystem has its own host and the registry is served at
@@ -62,6 +74,48 @@ steps:
   - run: cargo publish --registry artify
 ```
 
+### Install with a read-only token, publish with a step-local one
+
+A job that only installs needs no more than `packages:read`, so ask for that:
+the exchange may only narrow what the binding grants.
+
+```yaml
+  - uses: CaptainEmpower/artify/.github/actions/artify-setup@<commit-sha>
+    with:
+      ecosystem: cargo
+      registry-url: https://cargo.artify.monster
+      cargo-registry-name: artify-default   # match `registry =` in your manifests
+      token-mode: exchange
+      scopes: packages:read
+```
+
+For publishing, `export: false` writes nothing to `$GITHUB_ENV` or client
+config, so the publish token is not in any step's environment by default. It is
+only a step output, and the step below is the one that names it:
+
+```yaml
+  - id: publish-token
+    uses: CaptainEmpower/artify/.github/actions/artify-setup@<commit-sha>
+    with:
+      ecosystem: cargo
+      registry-url: https://cargo.artify.monster
+      token-mode: exchange
+      scopes: packages:write
+      ttl-seconds: '600'
+      export: false
+  - run: cargo publish --registry artify-default
+    env:
+      CARGO_REGISTRIES_ARTIFY_DEFAULT_TOKEN: ${{ steps.publish-token.outputs.token }}
+      CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
+```
+
+With `export: false` the action configures no client, so the registry's index
+must come from the repository's own `.cargo/config.toml` (or
+`CARGO_REGISTRIES_<NAME>_INDEX`). This is not isolation between steps: any
+later step in the job that names `steps.<id>.outputs.token` can read the token,
+and so can a step that is handed it. What `export: false` removes is the token
+being in every step's environment, and in package scripts, by default.
+
 For a deployment that serves every ecosystem under one base URL instead
 (api-gateway's tenant routes, `/t/:tenant/<ecosystem>/*`), pass that base with
 `layout: path-prefix`; the action then appends `/npm/`, `/pypi/`, `/cargo/` or
@@ -78,13 +132,26 @@ For a deployment that serves every ecosystem under one base URL instead
 | `scope`        | no       | —                        | npm scope (e.g. `@acme`) for a scoped registry                 |
 | `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque token, ADR-0080)       |
 | `exchange-url` | no       | `<registry-url>/-/oidc/token` | Override for `layout: path-prefix` or other routing       |
+| `scopes`       | no       | — (binding's full grant) | Exchange only. Comma- or space-separated, e.g. `packages:read` |
+| `ttl-seconds`  | no       | — (server default)       | Exchange only. A positive whole number of seconds with no leading zero; the server may cap it |
+| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config; `token` output only |
+| `cargo-registry-name` | no | `artify`               | `[registries.<name>]` and `CARGO_REGISTRIES_<NAME>_TOKEN`      |
 
-The configuration step lives in `configure.sh`; `test.sh` checks what it writes
-for every ecosystem and layout (`just test-artify-setup`, and CI on changes).
+`scopes` or `ttl-seconds` with `token-mode: direct` is an error: the OIDC JWT
+cannot be narrowed, so a request for less must not quietly get more.
+
+The configuration step lives in `configure.sh`. The token inputs (`token-mode`,
+`scopes`, `ttl-seconds`, `export`) are validated in `request.sh` before anything
+is minted; client inputs such as `cargo-registry-name` are checked by
+`configure.sh`, which runs only when `export` is true. With `export: false` the
+action configures no client, so those inputs are neither used nor checked. `test.sh` checks what each one writes for every ecosystem, layout
+and token input (`just test-artify-setup`, and CI on changes).
 
 ## Output
 
-- `token` — the minted OIDC token (also exported as `ARTIFY_TOKEN` and masked).
+- `token`: the credential (the opaque token in exchange mode, else the OIDC JWT),
+  masked. Also exported as `ARTIFY_TOKEN` when `export` is `true`. In exchange
+  mode the JWT itself is never exported.
 
 ## How it maps to server-side auth
 
