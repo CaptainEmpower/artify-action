@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Tests configure.sh: runs it with fixed inputs in a throwaway HOME/GITHUB_ENV and
-# checks the client configuration it writes. Run: just test (or bash test.sh)
+# Tests request.sh and configure.sh: runs each with fixed inputs in a throwaway
+# HOME/GITHUB_ENV and checks the exchange body request.sh builds and the client
+# configuration configure.sh writes. Run: just test (or bash test.sh)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"

@@ -181,6 +181,6 @@ registry side needs a matching release of this action.
 just test   # or: bash test.sh
 ```
 
-`test.sh` needs only bash and coreutils. It checks the exchange body
+`test.sh` needs bash, coreutils, grep and awk. It checks the exchange body
 `request.sh` builds and the files and environment `configure.sh` writes, for
 every ecosystem, layout and token input.

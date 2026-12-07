@@ -18,9 +18,11 @@ concurrency:
 jobs:
   test:
     name: test.sh
-    # Same runner selection as artify. On a public repository, check that the
-    # org's runner group does not hand fork pull requests a self-hosted runner.
-    runs-on: ${{ vars.CI_RUNNER_DEFAULT || 'ubuntu-latest' }}
+    # A pull request from a fork runs code nobody here has reviewed, so it never
+    # gets the organization's runner (vars.CI_RUNNER_DEFAULT, which may be
+    # self-hosted): it runs on a GitHub-hosted one. Pushes and pull requests from
+    # branches of this repository use the organization's runner.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER_DEFAULT || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
