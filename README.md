@@ -113,6 +113,58 @@ later step in the job that names `steps.<id>.outputs.token` can read the token,
 and so can a step that is handed it. What `export: false` removes is the token
 being in every step's environment, and in package scripts, by default.
 
+### Keep your own client config and take just the token
+
+`export: false` hands back only the `token` output, so a job that wants the
+credential in the environment has to re-export it itself. `export: token-only`
+does that for you: it exports the environment variables the ecosystem's client
+reads the credential from, writes no client config file, runs no CLI login, and
+does not export the generic `ARTIFY_TOKEN`.
+
+Use it when the repository owns its client config. A cargo workspace that
+Dependabot must also resolve is the usual case: Dependabot does not run actions,
+so `[registries.<name>]` has to be committed to `.cargo/config.toml`, and a
+second table written into `$HOME/.cargo/config.toml` would be a second source of
+truth for the index URL.
+
+```yaml
+  # .cargo/config.toml in the repository already has:
+  #   [registries.captain]
+  #   index = "sparse+https://cargo.artify.monster/t/captain/"
+  #   credential-provider = "cargo:token"
+  - uses: CaptainEmpower/artify-action@<commit-sha>
+    with:
+      ecosystem: cargo
+      registry-url: https://cargo.artify.monster/t/captain
+      cargo-registry-name: captain
+      token-mode: exchange
+      scopes: packages:read
+      export: token-only
+  - run: cargo fetch  # CARGO_REGISTRIES_CAPTAIN_TOKEN is in the environment
+```
+
+`ARTIFY_TOKEN` is withheld for every ecosystem, not just the ones whose rows
+below mention it: the action appends it only when `export` is the literal
+`true`. Per ecosystem, `token-only` otherwise means:
+
+| Ecosystem | With `token-only`                                                        |
+| --------- | ------------------------------------------------------------------------ |
+| `cargo`   | `CARGO_REGISTRIES_<NAME>_TOKEN` and `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS`; no `[registries.<name>]` table is written |
+| `pypi`    | `TWINE_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
+| `maven`   | `ARTIFY_MAVEN_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
+| `npm`     | **Refused** — the credential is a line in `~/.npmrc`, not a variable       |
+| `docker`  | **Refused** — the credential is a CLI login                               |
+| `generic` | **Refused** — its only credential is `ARTIFY_TOKEN`, which this mode withholds |
+
+The three refusals fail the step rather than exporting nothing, so a workflow
+cannot look configured and then 401 at the registry. For those, use
+`export: false` and write the credential yourself from the `token` output.
+
+`token-only` is about which step's environment holds the token, not about
+isolation: the credential variables it exports are visible to every later step
+in the job, exactly as with `export: true`. What it removes is the client config
+the action would otherwise write.
+
 For a deployment that serves every ecosystem under one base URL instead
 (tenant routes such as `/t/<tenant>/<ecosystem>/*`), pass that base with
 `layout: path-prefix`; the action then appends `/npm/`, `/pypi/`, `/cargo/` or
@@ -131,7 +183,7 @@ For a deployment that serves every ecosystem under one base URL instead
 | `exchange-url` | no       | `<registry-url>/-/oidc/token` | Override for `layout: path-prefix` or other routing       |
 | `scopes`       | no       | — (binding's full grant) | Exchange only. Comma- or space-separated, e.g. `packages:read` |
 | `ttl-seconds`  | no       | — (server default)       | Exchange only. A positive whole number of seconds with no leading zero; the server may cap it |
-| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config; `token` output only |
+| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config, `token` output only; `token-only`: credential variables only, no client config (see above) |
 | `cargo-registry-name` | no | `artify`               | `[registries.<name>]` and `CARGO_REGISTRIES_<NAME>_TOKEN`      |
 
 `scopes` or `ttl-seconds` with `token-mode: direct` is an error: the OIDC JWT
@@ -140,8 +192,9 @@ cannot be narrowed, so a request for less must not quietly get more.
 The configuration step lives in `configure.sh`. The token inputs (`token-mode`,
 `scopes`, `ttl-seconds`, `export`) are validated in `request.sh` before anything
 is minted; client inputs such as `cargo-registry-name` are checked by
-`configure.sh`, which runs only when `export` is true. With `export: false` the
-action configures no client, so those inputs are neither used nor checked. `test.sh` checks what each one writes for every ecosystem, layout
+`configure.sh`, which runs when `export` is true or `token-only`. With
+`export: false` the action configures no client, so those inputs are neither
+used nor checked. `test.sh` checks what each one writes for every ecosystem, layout
 and token input (`just test`, and CI on every push and pull request).
 
 ## Output
