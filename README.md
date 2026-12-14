@@ -143,13 +143,15 @@ truth for the index URL.
   - run: cargo fetch  # CARGO_REGISTRIES_CAPTAIN_TOKEN is in the environment
 ```
 
-Per ecosystem, `token-only` means:
+`ARTIFY_TOKEN` is withheld for every ecosystem, not just the ones whose rows
+below mention it: the action appends it only when `export` is the literal
+`true`. Per ecosystem, `token-only` otherwise means:
 
 | Ecosystem | With `token-only`                                                        |
 | --------- | ------------------------------------------------------------------------ |
 | `cargo`   | `CARGO_REGISTRIES_<NAME>_TOKEN` and `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS`; no `[registries.<name>]` table is written |
-| `pypi`    | Unchanged — `TWINE_*` is already all environment                          |
-| `maven`   | Unchanged — `ARTIFY_MAVEN_*` is already all environment                   |
+| `pypi`    | `TWINE_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
+| `maven`   | `ARTIFY_MAVEN_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
 | `npm`     | **Refused** — the credential is a line in `~/.npmrc`, not a variable       |
 | `docker`  | **Refused** — the credential is a CLI login                               |
 | `generic` | **Refused** — its only credential is `ARTIFY_TOKEN`, which this mode withholds |

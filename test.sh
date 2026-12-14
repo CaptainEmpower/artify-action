@@ -136,15 +136,17 @@ t_token_only_cargo_still_validates_the_registry_name() {
   run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster 'CARGO_REGISTRY_NAME=Captain]' EXPORT=token-only &&
     grep -q "cargo-registry-name must match" "$sandbox/stderr" && exported_nothing
 }
-# pypi and maven put everything in the environment already, so token-only is
-# the same as the default there.
-t_token_only_pypi_is_unchanged() {
+# pypi and maven put everything in the environment already, so configure.sh
+# writes the same variables under token-only. The generic ARTIFY_TOKEN is still
+# withheld, but action.yml appends that one, so it is out of this script's
+# reach and not asserted here.
+t_token_only_pypi_writes_the_same_twine_variables() {
   run 0 ECOSYSTEM=pypi REGISTRY_URL=https://pypi.artify.monster EXPORT=token-only &&
     expect_file "$sandbox/github_env" "TWINE_USERNAME=__token__
 TWINE_PASSWORD=tok123
 TWINE_REPOSITORY_URL=https://pypi.artify.monster/legacy/"
 }
-t_token_only_maven_is_unchanged() {
+t_token_only_maven_writes_the_same_placeholders() {
   run 0 ECOSYSTEM=maven REGISTRY_URL=https://maven.artify.monster EXPORT=token-only &&
     expect_file "$sandbox/github_env" "ARTIFY_MAVEN_URL=https://maven.artify.monster/
 ARTIFY_MAVEN_TOKEN=tok123"

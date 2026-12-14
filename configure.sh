@@ -105,7 +105,9 @@ case "$ECOSYSTEM" in
     ;;
   pypi)
     # twine reads these; the password is the token (username __token__). All
-    # three are environment variables, so token-only changes nothing here.
+    # three are environment variables, so token-only writes the same three. It
+    # still withholds the generic ARTIFY_TOKEN, which action.yml appends after
+    # this script and only when export is true.
     {
       echo "TWINE_USERNAME=__token__"
       echo "TWINE_PASSWORD=${ARTIFY_TOKEN}"
@@ -137,7 +139,9 @@ case "$ECOSYSTEM" in
     ;;
   maven)
     # Consumed by a settings.xml using these env placeholders. Both are
-    # environment variables, so token-only changes nothing here.
+    # environment variables, so token-only writes the same two. It still
+    # withholds the generic ARTIFY_TOKEN, which action.yml appends after this
+    # script and only when export is true.
     echo "ARTIFY_MAVEN_URL=$(ecosystem_url maven)" >> "$GITHUB_ENV"
     echo "ARTIFY_MAVEN_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
     ;;
