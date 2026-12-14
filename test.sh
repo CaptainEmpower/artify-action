@@ -119,6 +119,54 @@ index = "sparse+https://cargo.artify.monster/"' &&
     grep -qx 'CARGO_REGISTRIES_ARTIFY_DEFAULT_TOKEN=tok123' "$sandbox/github_env" &&
     ! grep -q '^CARGO_REGISTRIES_ARTIFY_TOKEN=' "$sandbox/github_env"
 }
+# export: token-only -- the ecosystem's credential variables, no client config.
+t_token_only_cargo_exports_the_token_without_writing_a_registry_table() {
+  run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster/t/captain CARGO_REGISTRY_NAME=captain EXPORT=token-only &&
+    [ ! -e "$sandbox/.cargo/config.toml" ] &&
+    expect_file "$sandbox/github_env" "CARGO_REGISTRIES_CAPTAIN_TOKEN=tok123
+CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token"
+}
+# Without the credential provider cargo never sends the token, so token-only
+# keeps it: it is an environment variable, not client config.
+t_token_only_cargo_still_sets_the_credential_provider() {
+  run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster EXPORT=token-only &&
+    grep -qx 'CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token' "$sandbox/github_env"
+}
+t_token_only_cargo_still_validates_the_registry_name() {
+  run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster 'CARGO_REGISTRY_NAME=Captain]' EXPORT=token-only &&
+    grep -q "cargo-registry-name must match" "$sandbox/stderr" && exported_nothing
+}
+# pypi and maven put everything in the environment already, so token-only is
+# the same as the default there.
+t_token_only_pypi_is_unchanged() {
+  run 0 ECOSYSTEM=pypi REGISTRY_URL=https://pypi.artify.monster EXPORT=token-only &&
+    expect_file "$sandbox/github_env" "TWINE_USERNAME=__token__
+TWINE_PASSWORD=tok123
+TWINE_REPOSITORY_URL=https://pypi.artify.monster/legacy/"
+}
+t_token_only_maven_is_unchanged() {
+  run 0 ECOSYSTEM=maven REGISTRY_URL=https://maven.artify.monster EXPORT=token-only &&
+    expect_file "$sandbox/github_env" "ARTIFY_MAVEN_URL=https://maven.artify.monster/
+ARTIFY_MAVEN_TOKEN=tok123"
+}
+# Where the credential is a file, a CLI login, or ARTIFY_TOKEN itself,
+# token-only is refused rather than quietly exporting nothing.
+t_token_only_is_refused_where_the_credential_is_not_a_variable() {
+  run 1 ECOSYSTEM=npm REGISTRY_URL=https://npm.artify.monster EXPORT=token-only &&
+    grep -q "not available for npm" "$sandbox/stderr" && [ ! -e "$sandbox/.npmrc" ] && exported_nothing &&
+  run 1 ECOSYSTEM=docker REGISTRY_URL=https://docker.artify.monster EXPORT=token-only &&
+    grep -q "not available for docker" "$sandbox/stderr" && exported_nothing &&
+  run 1 ECOSYSTEM=generic REGISTRY_URL=https://generic.artify.monster EXPORT=token-only &&
+    grep -q "not available for generic" "$sandbox/stderr" && exported_nothing
+}
+# `false` means the action skips the step entirely, so configure.sh never sees
+# it; a caller passing it here is confused and is told so.
+t_configure_rejects_an_export_it_should_never_be_given() {
+  run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster EXPORT=false &&
+    grep -q "export must be" "$sandbox/stderr" && exported_nothing &&
+  run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster EXPORT=yes && exported_nothing
+}
+
 t_rejects_malformed_cargo_registry_name() {
   run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster 'CARGO_REGISTRY_NAME=Artify]' &&
     grep -q "cargo-registry-name must match" "$sandbox/stderr" && [ ! -e "$sandbox/.cargo/config.toml" ] &&
@@ -220,6 +268,19 @@ t_request_rejects_an_unknown_token_mode() {
 }
 t_request_rejects_an_export_that_is_not_a_boolean() {
   request 1 EXPORT=yes && grep -q "export must be" "$sandbox/stderr"
+}
+t_request_passes_token_only_through() {
+  request 0 EXPORT=token-only && grep -qx 'export=token-only' "$sandbox/stdout" &&
+    request 0 TOKEN_MODE=exchange EXPORT=token-only SCOPES=packages:read &&
+    expect_file "$sandbox/stdout" 'export=token-only
+body={"scopes":["packages:read"]}'
+}
+# A near miss must not be taken for the real thing.
+t_request_rejects_lookalikes_of_token_only() {
+  local v
+  for v in token_only tokenonly TOKEN-ONLY 'token-only ' only; do
+    request 1 "EXPORT=$v" && grep -q "export must be" "$sandbox/stderr" || return 1
+  done
 }
 
 # The registry verifies CI tokens against this one audience (GITHUB_OIDC_AUDIENCE

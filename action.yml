@@ -60,7 +60,14 @@ inputs:
       registry client, so every later step in the job can use it. 'false':
       write nothing to $GITHUB_ENV or client config, and only return the
       `token` output. Use 'false' for a publish token, so only the step that
-      reads the output holds it.
+      reads the output holds it. 'token-only': export the environment
+      variables the ecosystem's client reads the credential from, but write
+      no client config file, run no CLI login, and do not export the generic
+      ARTIFY_TOKEN. Use it when the repository owns its client config -- a
+      cargo workspace that must commit [registries.<name>] for Dependabot,
+      for instance. Refused for npm and docker, whose credential is a file
+      and a CLI login, and for generic, whose only credential is
+      ARTIFY_TOKEN.
     required: false
     default: 'true'
   cargo-registry-name:
@@ -72,7 +79,7 @@ inputs:
 
 outputs:
   token:
-    description: 'The credential: the opaque token when token-mode=exchange, else the OIDC JWT. Masked. Also exported as ARTIFY_TOKEN when export=true.'
+    description: 'The credential: the opaque token when token-mode=exchange, else the OIDC JWT. Masked. Also exported as ARTIFY_TOKEN when export=true, but not when export is false or token-only.'
     value: ${{ steps.exchange.outputs.token || steps.token.outputs.token }}
 
 runs:
@@ -81,8 +88,8 @@ runs:
     # Validate the token inputs (token-mode, scopes, ttl-seconds, export) before
     # minting anything, and build the exchange body. Client inputs such as
     # cargo-registry-name and scope are checked by configure.sh, after the mint,
-    # and only when export=true: with export=false they are neither used nor
-    # checked.
+    # and only when export is true or token-only: with export=false they are
+    # neither used nor checked.
     - id: request
       shell: bash
       env:
@@ -142,8 +149,9 @@ runs:
 
     - name: Configure registry client
       # Gate on request.sh's normalized flag, never the raw input, so an explicit
-      # `export: ''` is the default in both places.
-      if: steps.request.outputs.export == 'true'
+      # `export: ''` is the default in both places. Only `false` skips the step:
+      # token-only still exports the ecosystem's credential variables.
+      if: steps.request.outputs.export != 'false'
       shell: bash
       env:
         ECOSYSTEM: ${{ inputs.ecosystem }}
@@ -151,10 +159,16 @@ runs:
         LAYOUT: ${{ inputs.layout }}
         NPM_SCOPE: ${{ inputs.scope }}
         CARGO_REGISTRY_NAME: ${{ inputs.cargo-registry-name }}
+        EXPORT: ${{ steps.request.outputs.export }}
         ARTIFY_TOKEN: ${{ steps.exchange.outputs.token || steps.token.outputs.token }}
       # configure.sh validates each client input before it writes any file or
       # $GITHUB_ENV line, so a bad one fails the step before any token is exported
       # to later steps. The token is in this step's own env either way.
       run: |
         bash "$GITHUB_ACTION_PATH/configure.sh"
-        echo "ARTIFY_TOKEN=$ARTIFY_TOKEN" >> "$GITHUB_ENV"
+        # token-only exports the ecosystem's own credential variables and not
+        # this generic one, so a job that asked for a narrowed cargo token does
+        # not also hand every later step an ARTIFY_TOKEN.
+        if [ "$EXPORT" = 'true' ]; then
+          echo "ARTIFY_TOKEN=$ARTIFY_TOKEN" >> "$GITHUB_ENV"
+        fi

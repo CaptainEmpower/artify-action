@@ -11,10 +11,11 @@
 #                narrow what the trust binding grants, so a write request
 #                against a read-only binding fails closed.
 #   TTL_SECONDS  optional, exchange only: token lifetime in whole seconds.
-#   EXPORT       true (default) | false
+#   EXPORT       true (default) | false | token-only
 #
 # Output, in $GITHUB_OUTPUT format on stdout:
-#   export=<true|false>  the normalized flag; the action gates on this, never on
+#   export=<true|false|token-only>
+#                        the normalized flag; the action gates on this, never on
 #                        the raw input, so an explicit `export: ''` means the
 #                        default here and there alike
 #   body=<json>          the exchange request body (empty in direct mode)
@@ -37,8 +38,8 @@ die() {
 }
 
 case "$EXPORT" in
-  true | false) ;;
-  *) die "export must be 'true' or 'false' (got '$EXPORT')" ;;
+  true | false | token-only) ;;
+  *) die "export must be 'true', 'false' or 'token-only' (got '$EXPORT')" ;;
 esac
 
 case "$TOKEN_MODE" in
