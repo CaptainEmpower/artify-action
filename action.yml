@@ -60,20 +60,25 @@ inputs:
       registry client, so every later step in the job can use it. 'false':
       write nothing to $GITHUB_ENV or client config, and only return the
       `token` output. Use 'false' for a publish token, so only the step that
-      reads the output holds it. 'token-only': export the environment
-      variables the ecosystem's client reads the credential from, but write
-      no client config file, run no CLI login, and do not export the generic
-      ARTIFY_TOKEN. Use it when the repository owns its client config -- a
-      cargo workspace that must commit [registries.<name>] for Dependabot,
-      for instance. Refused for npm and docker, whose credential is a file
-      and a CLI login, and for generic, whose only credential is
-      ARTIFY_TOKEN.
+      reads the output holds it. 'token-only': deliver only the ecosystem's
+      credential ($CARGO_HOME/credentials.toml + static provider env for cargo;
+      env vars for pypi and maven), without writing client config files like
+      config.toml, running a CLI login, or exporting the generic ARTIFY_TOKEN.
+      Use it when the repository owns its client config -- a cargo workspace
+      that must commit [registries.<name>] for Dependabot, for instance.
+      Refused for npm and docker, whose credential is inside ~/.npmrc or a CLI
+      login, and for generic, whose only credential is ARTIFY_TOKEN.
+      Note: cargo tokens stay on disk in $CARGO_HOME/credentials.toml (0600)
+      for the runner's lifetime — do not cache ~/.cargo wholesale with
+      actions/cache, and scrub it in an `if: always()` step on non-ephemeral
+      self-hosted runners.
     required: false
     default: 'true'
   cargo-registry-name:
     description: >-
-      Cargo registry name (ecosystem=cargo): the [registries.<name>] table and
-      CARGO_REGISTRIES_<NAME>_TOKEN. Match the `registry =` your manifests use.
+      Cargo registry name (ecosystem=cargo): the [registries.<name>] table in
+      $CARGO_HOME/config.toml (when export=true) and $CARGO_HOME/credentials.toml.
+      Match the `registry =` your manifests use.
     required: false
     default: 'artify'
 
@@ -150,7 +155,7 @@ runs:
     - name: Configure registry client
       # Gate on request.sh's normalized flag, never the raw input, so an explicit
       # `export: ''` is the default in both places. Only `false` skips the step:
-      # token-only still exports the ecosystem's credential variables.
+      # token-only still configures the ecosystem's credentials.
       if: steps.request.outputs.export != 'false'
       shell: bash
       env:
@@ -166,7 +171,7 @@ runs:
       # to later steps. The token is in this step's own env either way.
       run: |
         bash "$GITHUB_ACTION_PATH/configure.sh"
-        # token-only exports the ecosystem's own credential variables and not
+        # token-only configures the ecosystem's own credentials and not
         # this generic one, so a job that asked for a narrowed cargo token does
         # not also hand every later step an ARTIFY_TOKEN.
         if [ "$EXPORT" = 'true' ]; then

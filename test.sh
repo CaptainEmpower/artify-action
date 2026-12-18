@@ -33,6 +33,11 @@ expect_file() {
   fi
 }
 
+# Octal permissions (portable across GNU coreutils and macOS BSD stat).
+file_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
+
 check() {
   local name="$1"; shift
   if "$@"; then pass=$((pass + 1)); echo "ok   $name"; else fail=$((fail + 1)); echo "FAIL $name"; fi
@@ -42,7 +47,7 @@ t_npm_subdomain_scoped() {
   run 0 ECOSYSTEM=npm REGISTRY_URL=https://npm.artify.monster NPM_SCOPE=@acme &&
     expect_file "$sandbox/.npmrc" "@acme:registry=https://npm.artify.monster/
 //npm.artify.monster/:_authToken=tok123" &&
-    [ "$(stat -c %a "$sandbox/.npmrc")" = 600 ]
+    [ "$(file_mode "$sandbox/.npmrc")" = 600 ]
 }
 t_npm_subdomain_trailing_slash_unscoped() {
   run 0 ECOSYSTEM=npm REGISTRY_URL=https://npm.artify.monster/ &&
@@ -72,8 +77,11 @@ t_cargo_subdomain() {
   run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster &&
     expect_file "$sandbox/.cargo/config.toml" '[registries.artify]
 index = "sparse+https://cargo.artify.monster/"' &&
-    expect_file "$sandbox/github_env" "CARGO_REGISTRIES_ARTIFY_TOKEN=tok123
-CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token"
+    expect_file "$sandbox/.cargo/credentials.toml" '[registries.artify]
+token = "tok123"' &&
+    [ "$(file_mode "$sandbox/.cargo/credentials.toml")" = 600 ] &&
+    expect_file "$sandbox/github_env" "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token" &&
+    ! grep -q '^CARGO_REGISTRIES_' "$sandbox/github_env"
 }
 t_cargo_path_prefix() {
   run 0 ECOSYSTEM=cargo REGISTRY_URL=https://api.example/t/acme LAYOUT=path-prefix &&
@@ -112,29 +120,120 @@ t_configure_error_cannot_inject_a_workflow_command() {
     [ "$(wc -l < "$sandbox/stderr")" -eq 1 ] && grep -q '%0A::add-mask::pwn%25' "$sandbox/stderr" && exported_nothing
 }
 
-t_cargo_registry_name_sets_the_table_and_the_token_variable() {
+t_cargo_registry_name_sets_config_and_credentials_tables() {
   run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster CARGO_REGISTRY_NAME=artify-default &&
     expect_file "$sandbox/.cargo/config.toml" '[registries.artify-default]
 index = "sparse+https://cargo.artify.monster/"' &&
-    grep -qx 'CARGO_REGISTRIES_ARTIFY_DEFAULT_TOKEN=tok123' "$sandbox/github_env" &&
-    ! grep -q '^CARGO_REGISTRIES_ARTIFY_TOKEN=' "$sandbox/github_env"
+    expect_file "$sandbox/.cargo/credentials.toml" '[registries.artify-default]
+token = "tok123"' &&
+    ! grep -q '^CARGO_REGISTRIES_' "$sandbox/github_env"
 }
-# export: token-only -- the ecosystem's credential variables, no client config.
-t_token_only_cargo_exports_the_token_without_writing_a_registry_table() {
+t_cargo_respects_custom_cargo_home() {
+  local custom
+  sandbox="$(mktemp -d)"
+  custom="$sandbox/custom-cargo"
+  : > "$sandbox/github_env"
+  env -i PATH="$PATH" HOME="$sandbox" CARGO_HOME="$custom" GITHUB_ENV="$sandbox/github_env" \
+    ARTIFY_TOKEN=tok123 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster CARGO_REGISTRY_NAME=captain \
+    bash "$here/configure.sh" > "$sandbox/stdout" 2> "$sandbox/stderr" &&
+    [ ! -e "$sandbox/.cargo" ] &&
+    expect_file "$custom/config.toml" '[registries.captain]
+index = "sparse+https://cargo.artify.monster/"' &&
+    expect_file "$custom/credentials.toml" '[registries.captain]
+token = "tok123"' &&
+    [ "$(file_mode "$custom/credentials.toml")" = 600 ]
+}
+t_cargo_credentials_update_is_idempotent_and_preserves_other_registries() {
+  sandbox="$(mktemp -d)"
+  mkdir -p "$sandbox/.cargo"
+  cat > "$sandbox/.cargo/credentials.toml" <<'EOF'
+# [registries.captain]
+[registries.other]
+token = "other-tok"
+
+  [registries.captain]  # old token
+token = "stale-tok"
+
+[registries.captain-staging]
+token = "staging-tok"
+EOF
+  chmod 644 "$sandbox/.cargo/credentials.toml"
+  : > "$sandbox/github_env"
+  env -i PATH="$PATH" HOME="$sandbox" GITHUB_ENV="$sandbox/github_env" \
+    ARTIFY_TOKEN=fresh-tok ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster \
+    CARGO_REGISTRY_NAME=captain EXPORT=token-only \
+    bash "$here/configure.sh" > "$sandbox/stdout" 2> "$sandbox/stderr" &&
+    [ "$(file_mode "$sandbox/.cargo/credentials.toml")" = 600 ] &&
+    expect_file "$sandbox/.cargo/credentials.toml" '# [registries.captain]
+[registries.other]
+token = "other-tok"
+
+[registries.captain-staging]
+token = "staging-tok"
+[registries.captain]
+token = "fresh-tok"'
+}
+t_cargo_credentials_replaces_quoted_and_spaced_toml_headers() {
+  local hdr
+  for hdr in '[registries."captain"]' "[registries.'captain']" '[ registries . captain ]' '["registries"."captain"]'; do
+    sandbox="$(mktemp -d)"
+    mkdir -p "$sandbox/.cargo"
+    printf '%s\ntoken = "stale-tok"\n' "$hdr" > "$sandbox/.cargo/credentials.toml"
+    : > "$sandbox/github_env"
+    env -i PATH="$PATH" HOME="$sandbox" GITHUB_ENV="$sandbox/github_env" \
+      ARTIFY_TOKEN=fresh-tok ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster \
+      CARGO_REGISTRY_NAME=captain EXPORT=token-only \
+      bash "$here/configure.sh" > "$sandbox/stdout" 2> "$sandbox/stderr" &&
+      expect_file "$sandbox/.cargo/credentials.toml" '[registries.captain]
+token = "fresh-tok"' || return 1
+  done
+}
+t_cargo_credentials_updates_legacy_credentials_file_when_present() {
+  sandbox="$(mktemp -d)"
+  mkdir -p "$sandbox/.cargo"
+  cat > "$sandbox/.cargo/credentials" <<'EOF'
+[registries.other]
+token = "other-tok"
+[registries.captain]
+token = "stale-tok"
+EOF
+  : > "$sandbox/github_env"
+  env -i PATH="$PATH" HOME="$sandbox" GITHUB_ENV="$sandbox/github_env" \
+    ARTIFY_TOKEN=fresh-tok ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster \
+    CARGO_REGISTRY_NAME=captain EXPORT=token-only \
+    bash "$here/configure.sh" > "$sandbox/stdout" 2> "$sandbox/stderr" &&
+    [ ! -e "$sandbox/.cargo/credentials.toml" ] &&
+    [ "$(file_mode "$sandbox/.cargo/credentials")" = 600 ] &&
+    expect_file "$sandbox/.cargo/credentials" '[registries.other]
+token = "other-tok"
+[registries.captain]
+token = "fresh-tok"'
+}
+t_cargo_credentials_escapes_toml_metacharacters() {
+  run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster EXPORT=token-only 'ARTIFY_TOKEN=tok"with\chars' &&
+    expect_file "$sandbox/.cargo/credentials.toml" '[registries.artify]
+token = "tok\"with\\chars"'
+}
+# export: token-only -- writes credentials without touching config.toml or exporting ARTIFY_TOKEN.
+t_token_only_cargo_writes_credentials_without_config_or_token_env() {
   run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster/t/captain CARGO_REGISTRY_NAME=captain EXPORT=token-only &&
     [ ! -e "$sandbox/.cargo/config.toml" ] &&
-    expect_file "$sandbox/github_env" "CARGO_REGISTRIES_CAPTAIN_TOKEN=tok123
-CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token"
+    expect_file "$sandbox/.cargo/credentials.toml" '[registries.captain]
+token = "tok123"' &&
+    [ "$(file_mode "$sandbox/.cargo/credentials.toml")" = 600 ] &&
+    expect_file "$sandbox/github_env" "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token" &&
+    ! grep -q '^CARGO_REGISTRIES_' "$sandbox/github_env"
 }
 # Without the credential provider cargo never sends the token, so token-only
-# keeps it: it is an environment variable, not client config.
+# keeps it: it is a static environment variable, not client config.
 t_token_only_cargo_still_sets_the_credential_provider() {
   run 0 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster EXPORT=token-only &&
     grep -qx 'CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token' "$sandbox/github_env"
 }
 t_token_only_cargo_still_validates_the_registry_name() {
   run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster 'CARGO_REGISTRY_NAME=Captain]' EXPORT=token-only &&
-    grep -q "cargo-registry-name must match" "$sandbox/stderr" && exported_nothing
+    grep -q "cargo-registry-name must match" "$sandbox/stderr" &&
+    [ ! -e "$sandbox/.cargo/credentials.toml" ] && exported_nothing
 }
 # pypi and maven put everything in the environment already, so configure.sh
 # writes the same variables under token-only. The generic ARTIFY_TOKEN is still
@@ -151,9 +250,9 @@ t_token_only_maven_writes_the_same_placeholders() {
     expect_file "$sandbox/github_env" "ARTIFY_MAVEN_URL=https://maven.artify.monster/
 ARTIFY_MAVEN_TOKEN=tok123"
 }
-# Where the credential is a file, a CLI login, or ARTIFY_TOKEN itself,
-# token-only is refused rather than quietly exporting nothing.
-t_token_only_is_refused_where_the_credential_is_not_a_variable() {
+# Where the credential lives inside the client config file, a CLI login, or
+# ARTIFY_TOKEN itself, token-only is refused rather than quietly doing nothing.
+t_token_only_is_refused_when_credential_cannot_bypass_client_config() {
   run 1 ECOSYSTEM=npm REGISTRY_URL=https://npm.artify.monster EXPORT=token-only &&
     grep -q "not available for npm" "$sandbox/stderr" && [ ! -e "$sandbox/.npmrc" ] && exported_nothing &&
   run 1 ECOSYSTEM=docker REGISTRY_URL=https://docker.artify.monster EXPORT=token-only &&
@@ -171,7 +270,8 @@ t_configure_rejects_an_export_it_should_never_be_given() {
 
 t_rejects_malformed_cargo_registry_name() {
   run 1 ECOSYSTEM=cargo REGISTRY_URL=https://cargo.artify.monster 'CARGO_REGISTRY_NAME=Artify]' &&
-    grep -q "cargo-registry-name must match" "$sandbox/stderr" && [ ! -e "$sandbox/.cargo/config.toml" ] &&
+    grep -q "cargo-registry-name must match" "$sandbox/stderr" &&
+    [ ! -e "$sandbox/.cargo/config.toml" ] && [ ! -e "$sandbox/.cargo/credentials.toml" ] &&
     exported_nothing
 }
 

@@ -34,7 +34,7 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | --------- | ------------------------------- | ----------------------------------------------------------- |
 | npm       | `https://npm.artify.monster`    | `.npmrc`: `<scope>:registry=https://npm.artify.monster/` + auth |
 | pypi      | `https://pypi.artify.monster`   | `TWINE_REPOSITORY_URL=https://pypi.artify.monster/legacy/`  |
-| cargo     | `https://cargo.artify.monster`  | `index = "sparse+https://cargo.artify.monster/"`, the token and the `cargo:token` credential provider |
+| cargo     | `https://cargo.artify.monster`  | `$CARGO_HOME/config.toml` (`index`), `$CARGO_HOME/credentials.toml` (`token`, `0600`), and `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token` |
 | maven     | `https://maven.artify.monster`  | `ARTIFY_MAVEN_URL=https://maven.artify.monster/`            |
 | docker    | the registry host               | `docker login <host>`                                       |
 | generic   | any base URL                    | `ARTIFY_REGISTRY_URL`                                       |
@@ -116,16 +116,38 @@ being in every step's environment, and in package scripts, by default.
 ### Keep your own client config and take just the token
 
 `export: false` hands back only the `token` output, so a job that wants the
-credential in the environment has to re-export it itself. `export: token-only`
-does that for you: it exports the environment variables the ecosystem's client
-reads the credential from, writes no client config file, runs no CLI login, and
-does not export the generic `ARTIFY_TOKEN`.
+credential configured for later steps has to wire it up itself. `export: token-only`
+does that for you: it writes only the credential (`$CARGO_HOME/credentials.toml`
+plus the static `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS` for cargo; env vars
+for pypi and maven), writes no client config file (`config.toml`), runs no CLI
+login, and does not export the generic `ARTIFY_TOKEN`.
 
 Use it when the repository owns its client config. A cargo workspace that
 Dependabot must also resolve is the usual case: Dependabot does not run actions,
 so `[registries.<name>]` has to be committed to `.cargo/config.toml`, and a
-second table written into `$HOME/.cargo/config.toml` would be a second source of
+second table written into `$CARGO_HOME/config.toml` would be a second source of
 truth for the index URL.
+
+For `cargo`, the rotating OIDC token is written to
+`${CARGO_HOME:-$HOME/.cargo}/credentials.toml` (or legacy
+`$CARGO_HOME/credentials` if already present, matching Cargo's lookup order;
+`0600`, idempotently updating only `[registries.<name>]`) rather than exported
+as `CARGO_REGISTRIES_<NAME>_TOKEN` in `$GITHUB_ENV`. `Swatinem/rust-cache`
+hashes the value of every `CARGO*` environment variable into its cache key, so
+putting a per-run token in `$GITHUB_ENV` makes every CI run a cache miss. Cargo
+reads `credentials.toml` natively via `cargo:token`, `Swatinem/rust-cache` does
+not cache or hash `credentials.toml`, and a later publish step's step-local
+`CARGO_REGISTRIES_<NAME>_TOKEN` environment variable still overrides
+`credentials.toml`. Non-Cargo steps that need the raw token (such as
+`docker buildx --secret` or `curl`) should read `steps.<id>.outputs.token`.
+
+> **On-disk lifecycle note:** because this is a composite action (no `post`
+> hook), `$CARGO_HOME/credentials.toml` (and `~/.npmrc` / Docker config)
+> remains on disk until the runner exits or the token expires. Never cache
+> `$CARGO_HOME` / `~/.cargo` wholesale with `actions/cache` (use
+> `Swatinem/rust-cache`, which excludes `credentials.toml`), and on
+> non-ephemeral self-hosted runners remove `$CARGO_HOME/credentials.toml` in an
+> `if: always()` teardown step.
 
 ```yaml
   # .cargo/config.toml in the repository already has:
@@ -140,7 +162,7 @@ truth for the index URL.
       token-mode: exchange
       scopes: packages:read
       export: token-only
-  - run: cargo fetch  # CARGO_REGISTRIES_CAPTAIN_TOKEN is in the environment
+  - run: cargo fetch  # reads [registries.captain] token from $CARGO_HOME/credentials.toml
 ```
 
 `ARTIFY_TOKEN` is withheld for every ecosystem, not just the ones whose rows
@@ -149,10 +171,10 @@ below mention it: the action appends it only when `export` is the literal
 
 | Ecosystem | With `token-only`                                                        |
 | --------- | ------------------------------------------------------------------------ |
-| `cargo`   | `CARGO_REGISTRIES_<NAME>_TOKEN` and `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS`; no `[registries.<name>]` table is written |
+| `cargo`   | `[registries.<name>]` token in `$CARGO_HOME/credentials.toml` (`0600`) and `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS=cargo:token`; no `config.toml` entry and no `CARGO_REGISTRIES_*_TOKEN` in `$GITHUB_ENV` |
 | `pypi`    | `TWINE_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
 | `maven`   | `ARTIFY_MAVEN_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
-| `npm`     | **Refused** — the credential is a line in `~/.npmrc`, not a variable       |
+| `npm`     | **Refused** — the credential lives inside `~/.npmrc` alongside registry config |
 | `docker`  | **Refused** — the credential is a CLI login                               |
 | `generic` | **Refused** — its only credential is `ARTIFY_TOKEN`, which this mode withholds |
 
@@ -160,10 +182,10 @@ The three refusals fail the step rather than exporting nothing, so a workflow
 cannot look configured and then 401 at the registry. For those, use
 `export: false` and write the credential yourself from the `token` output.
 
-`token-only` is about which step's environment holds the token, not about
-isolation: the credential variables it exports are visible to every later step
+`token-only` is about avoiding client config duplication, not about
+isolation: the credentials it writes or exports are visible to every later step
 in the job, exactly as with `export: true`. What it removes is the client config
-the action would otherwise write.
+the action would otherwise write (and the generic `ARTIFY_TOKEN`).
 
 For a deployment that serves every ecosystem under one base URL instead
 (tenant routes such as `/t/<tenant>/<ecosystem>/*`), pass that base with
@@ -183,8 +205,8 @@ For a deployment that serves every ecosystem under one base URL instead
 | `exchange-url` | no       | `<registry-url>/-/oidc/token` | Override for `layout: path-prefix` or other routing       |
 | `scopes`       | no       | — (binding's full grant) | Exchange only. Comma- or space-separated, e.g. `packages:read` |
 | `ttl-seconds`  | no       | — (server default)       | Exchange only. A positive whole number of seconds with no leading zero; the server may cap it |
-| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config, `token` output only; `token-only`: credential variables only, no client config (see above) |
-| `cargo-registry-name` | no | `artify`               | `[registries.<name>]` and `CARGO_REGISTRIES_<NAME>_TOKEN`      |
+| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config, `token` output only; `token-only`: credential only (`credentials.toml` for cargo, env vars for pypi/maven), no client config (see above) |
+| `cargo-registry-name` | no | `artify`               | `[registries.<name>]` in `$CARGO_HOME/config.toml` and `$CARGO_HOME/credentials.toml` |
 
 `scopes` or `ttl-seconds` with `token-mode: direct` is an error: the OIDC JWT
 cannot be narrowed, so a request for less must not quietly get more.
