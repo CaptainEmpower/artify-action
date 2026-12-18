@@ -129,16 +129,25 @@ second table written into `$CARGO_HOME/config.toml` would be a second source of
 truth for the index URL.
 
 For `cargo`, the rotating OIDC token is written to
-`${CARGO_HOME:-$HOME/.cargo}/credentials.toml` (`0600`, idempotently updating
-only `[registries.<name>]`) rather than exported as
-`CARGO_REGISTRIES_<NAME>_TOKEN` in `$GITHUB_ENV`. `Swatinem/rust-cache` hashes
-the value of every `CARGO*` environment variable into its cache key, so putting
-a per-run token in `$GITHUB_ENV` makes every CI run a cache miss. Cargo reads
-`credentials.toml` natively via `cargo:token`, `Swatinem/rust-cache` does not
-cache or hash `credentials.toml`, and a later publish step's step-local
+`${CARGO_HOME:-$HOME/.cargo}/credentials.toml` (or legacy
+`$CARGO_HOME/credentials` if already present, matching Cargo's lookup order;
+`0600`, idempotently updating only `[registries.<name>]`) rather than exported
+as `CARGO_REGISTRIES_<NAME>_TOKEN` in `$GITHUB_ENV`. `Swatinem/rust-cache`
+hashes the value of every `CARGO*` environment variable into its cache key, so
+putting a per-run token in `$GITHUB_ENV` makes every CI run a cache miss. Cargo
+reads `credentials.toml` natively via `cargo:token`, `Swatinem/rust-cache` does
+not cache or hash `credentials.toml`, and a later publish step's step-local
 `CARGO_REGISTRIES_<NAME>_TOKEN` environment variable still overrides
 `credentials.toml`. Non-Cargo steps that need the raw token (such as
 `docker buildx --secret` or `curl`) should read `steps.<id>.outputs.token`.
+
+> **On-disk lifecycle note:** because this is a composite action (no `post`
+> hook), `$CARGO_HOME/credentials.toml` (and `~/.npmrc` / Docker config)
+> remains on disk until the runner exits or the token expires. Never cache
+> `$CARGO_HOME` / `~/.cargo` wholesale with `actions/cache` (use
+> `Swatinem/rust-cache`, which excludes `credentials.toml`), and on
+> non-ephemeral self-hosted runners remove `$CARGO_HOME/credentials.toml` in an
+> `if: always()` teardown step.
 
 ```yaml
   # .cargo/config.toml in the repository already has:

@@ -66,7 +66,8 @@ esac
 # True when the caller owns the client config and wants only the credentials.
 # Each branch below uses it to skip its client config file write or CLI login.
 token_only() { [ "$EXPORT" = token-only ]; }
-# Refuse, rather than export nothing, where the credential is not a variable.
+# Refuse, rather than configuring nothing, where the credential cannot be
+# written without touching client config (or is ARTIFY_TOKEN itself).
 # An `if`, not `token_only && die`: that form returns 1 in the common case, and
 # `set -e` would abort the script on the call itself.
 no_token_only() {
@@ -88,15 +89,18 @@ ecosystem_url() {
   esac
 }
 
-# Write or replace [registries.<name>] in $CARGO_HOME/credentials.toml with
-# mode 0600, preserving any other registry tables. Keeps the per-run token out
-# of $GITHUB_ENV (CARGO_REGISTRIES_<NAME>_TOKEN), because Swatinem/rust-cache
-# hashes every CARGO* env var value into its restore key and would otherwise
-# miss on every run.
+# Write or replace [registries.<name>] in $CARGO_HOME/credentials.toml (or
+# legacy $CARGO_HOME/credentials when present, matching Cargo's lookup order)
+# with mode 0600, preserving any other registry tables. Keeps the per-run token
+# out of $GITHUB_ENV (CARGO_REGISTRIES_<NAME>_TOKEN), because
+# Swatinem/rust-cache hashes every CARGO* env var value into its restore key
+# and would otherwise miss on every run.
 write_cargo_credentials() {
   local cargo_home="$1" name="$2" token="$3"
   local creds="$cargo_home/credentials.toml"
-  local header="[registries.${name}]"
+  if [ -f "$cargo_home/credentials" ]; then
+    creds="$cargo_home/credentials"
+  fi
   local toml_token="$token"
   toml_token="${toml_token//\\/\\\\}"
   toml_token="${toml_token//\"/\\\"}"
@@ -105,14 +109,17 @@ write_cargo_credentials() {
     tmp="$(mktemp "$cargo_home/.credentials.toml.XXXXXX")"
     trap 'rm -f "$tmp"' EXIT
     if [ -f "$creds" ]; then
-      awk -v hdr="$header" '
+      awk -v name="$name" '
+        BEGIN {
+          pat = "^\\[[[:space:]]*(\"registries\"|\047registries\047|registries)[[:space:]]*\\.[[:space:]]*(\"" name "\"|\047" name "\047|" name ")[[:space:]]*\\]$"
+        }
         {
           trimmed = $0
           sub(/[[:space:]]*#.*/, "", trimmed)
           sub(/^[[:space:]]+/, "", trimmed)
           sub(/[[:space:]]+$/, "", trimmed)
           if (substr(trimmed, 1, 1) == "[") {
-            skip = (trimmed == hdr)
+            skip = (trimmed ~ pat)
           }
           if (!skip) print
         }
@@ -127,7 +134,7 @@ write_cargo_credentials() {
 
 case "$ECOSYSTEM" in
   npm)
-    no_token_only "npm reads the token from ~/.npmrc, not an environment variable; use export: false and write the credential yourself from the \`token\` output"
+    no_token_only "npm stores the token inside ~/.npmrc alongside registry config; use export: false and write the credential yourself from the \`token\` output"
     if [ -n "$NPM_SCOPE" ]; then
       case "$NPM_SCOPE" in @?*) ;; *) die "scope must look like @name (got '$NPM_SCOPE')" ;; esac
     fi
@@ -191,7 +198,7 @@ case "$ECOSYSTEM" in
     echo "ARTIFY_MAVEN_TOKEN=${ARTIFY_TOKEN}" >> "$GITHUB_ENV"
     ;;
   docker)
-    no_token_only "a docker login writes the credential to the client's config, not to an environment variable; use export: false and log in yourself from the \`token\` output"
+    no_token_only "a docker login writes the credential into docker's client config via CLI login; use export: false and log in yourself from the \`token\` output"
     printf '%s' "${ARTIFY_TOKEN}" | docker login "${host}" -u oidc --password-stdin
     ;;
   generic)

@@ -68,6 +68,10 @@ inputs:
       that must commit [registries.<name>] for Dependabot, for instance.
       Refused for npm and docker, whose credential is inside ~/.npmrc or a CLI
       login, and for generic, whose only credential is ARTIFY_TOKEN.
+      Note: cargo tokens stay on disk in $CARGO_HOME/credentials.toml (0600)
+      for the runner's lifetime — do not cache ~/.cargo wholesale with
+      actions/cache, and scrub it in an `if: always()` step on non-ephemeral
+      self-hosted runners.
     required: false
     default: 'true'
   cargo-registry-name:
