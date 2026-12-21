@@ -3,7 +3,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { exchange, run, MAX_ATTEMPTS, MAX_DELAY_MS } = require('./exchange.js');
+const { exchange, run, MAX_ATTEMPTS, MAX_DELAY_MS, DEFAULT_DELAY_MS } = require('./exchange.js');
 
 // A registry that answers each request with the next scripted response.
 function registry(responses) {
@@ -56,7 +56,62 @@ const cases = {
     const r = await attempt([LIMITED(46), OK], { random: () => 0.5 });
     assert.equal(r.data.token, 'opaque-token');
     assert.equal(r.calls.length, 2);
-    assert.deepEqual(r.slept, [46_000 + 2_500]);
+    // Jitter is up to a quarter of the delay: 46s -> up to 11.5s, half of it here.
+    assert.deepEqual(r.slept, [46_000 + 5_750]);
+  },
+
+  async 'a short delay still gets at least 5s of jitter'() {
+    const r = await attempt([LIMITED(2), OK], { random: () => 0.5 });
+    assert.deepEqual(r.slept, [2_000 + 2_500]);
+  },
+
+  async 'the documented limits are the ones in force'() {
+    assert.equal(MAX_ATTEMPTS, 4);
+    assert.equal(MAX_DELAY_MS, 60_000);
+    assert.equal(DEFAULT_DELAY_MS, 10_000);
+  },
+
+  async 'the wait finishes before the next request goes out'() {
+    const order = [];
+    const reg = registry([LIMITED(1), OK]);
+    await exchange({
+      url: 'u', jwt: 'j',
+      fetch: async (...a) => { order.push('fetch'); return reg.fetch(...a); },
+      sleep: async () => { await new Promise((r) => setImmediate(r)); order.push('slept'); },
+      random: () => 0,
+    });
+    assert.deepEqual(order, ['fetch', 'slept', 'fetch']);
+  },
+
+  async 'each wait is logged with its status and length'() {
+    const lines = [];
+    const reg = registry([LIMITED(3), OK]);
+    await exchange({ url: 'u', jwt: 'j', fetch: reg.fetch, sleep: async () => {}, random: () => 0, log: (l) => lines.push(l) });
+    assert.deepEqual(lines, ['artify-setup: token exchange answered 429; retrying in 3s (attempt 2 of 4)']);
+  },
+
+  async 'a fractional Retry-After is honoured and a negative one is not'() {
+    let r = await attempt([LIMITED(undefined, { 'retry-after': '1.5' }), OK]);
+    assert.deepEqual(r.slept, [1_500]);
+    r = await attempt([LIMITED(undefined, { 'retry-after': '-3' }), OK]);
+    assert.deepEqual(r.slept, [DEFAULT_DELAY_MS]);
+  },
+
+  async 'a request that got no answer is retried, and the cause is named when it never does'() {
+    const cause = Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' });
+    const offline = async () => { throw Object.assign(new TypeError('fetch failed'), { cause }); };
+    let slept = [];
+    let calls = 0;
+    const flaky = async (...a) => { calls += 1; if (calls === 1) return offline(); return registry([OK]).fetch(...a); };
+    const data = await exchange({ url: 'u', jwt: 'j', fetch: flaky, sleep: async (ms) => slept.push(ms), random: () => 0 });
+    assert.equal(data.token, 'opaque-token');
+    assert.deepEqual(slept, [DEFAULT_DELAY_MS]);
+
+    slept = [];
+    await assert.rejects(
+      exchange({ url: 'u', jwt: 'j', fetch: offline, sleep: async (ms) => slept.push(ms), random: () => 0 }),
+      /got no answer after 4 attempt\(s\) \(fetch failed: ENOTFOUND\)/);
+    assert.equal(slept.length, MAX_ATTEMPTS - 1);
   },
 
   async 'the Retry-After header wins over the body'() {
@@ -74,10 +129,12 @@ const cases = {
     assert.deepEqual(r.slept, [10_000]);
   },
 
-  async 'an unavailable edge (503) is retried with the default delay'() {
-    const r = await attempt([{ status: 503, body: 'upstream unavailable' }, OK]);
-    assert.equal(r.data.token, 'opaque-token');
-    assert.deepEqual(r.slept, [10_000]);
+  async 'an unavailable edge (502, 503, 504) is retried with the default delay'() {
+    for (const status of [502, 503, 504]) {
+      const r = await attempt([{ status, body: 'upstream unavailable' }, OK]);
+      assert.equal(r.data.token, 'opaque-token', String(status));
+      assert.deepEqual(r.slept, [10_000], String(status));
+    }
   },
 
   async 'a rate limit that never lifts fails after the last attempt, naming the limit'() {

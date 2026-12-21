@@ -245,11 +245,12 @@ With `token-mode: exchange` the action calls the registry's token endpoint
 - **Response:** `2xx` with `{"token": "...", "scopes": [...], "expires_in": N, "expires_at": "..."}`.
   `token` is required; `scopes` and `expires_at` are only logged.
 - **Rate limit:** a `429` (Artify limits exchanges per tenant, so several jobs
-  starting together can trip it) and a `502`/`503`/`504` are retried, up to four
-  attempts in all, after the delay the server names (`Retry-After`, else the
-  body's `error.retryAfter`, else 10 s; capped at 60 s) plus up to 5 s of jitter,
-  so jobs refused together do not come back together. Each wait is logged as a
-  warning. Any other status, including a `401`/`403` from a missing or narrower
+  starting together can trip it), a `502`/`503`/`504`, and a request that got no
+  answer at all (DNS, a reset connection) are retried, up to four attempts in
+  all, after the delay the server names (`Retry-After` in seconds, else the
+  body's `error.retryAfter`, else 10 s; capped at 60 s) plus a jitter of up to a
+  quarter of that delay, and at least up to 5 s, so jobs refused together do not
+  come back together. Each wait is logged as a warning. Any other status, including a `401`/`403` from a missing or narrower
   trust binding, fails the step at once with the server's message.
 
 The registry decides what is granted: requested scopes can only narrow the trust
@@ -266,4 +267,6 @@ just test   # or: bash test.sh
 `request.sh` builds and the files and environment `configure.sh` writes, for
 every ecosystem, layout and token input, and runs `exchange.test.js`, which drives
 `exchange.js` (the exchange and its retry) against a scripted registry with no
-network and no real waiting.
+network and no real waiting. CI's `smoke` job also runs the action itself
+(`uses: ./`) against `testdata/smoke-server.js`, a local stub that refuses once
+with a `429`.

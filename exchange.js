@@ -9,7 +9,9 @@
 // failed with `retryAfter: 46`, and each passed on a manual re-run). So a 429,
 // and a 502/503/504 from the edge in front of it, is retried, after the delay
 // the server names (the Retry-After header, else the body's `retryAfter`) plus
-// up to JITTER_MS so jobs refused together do not return together. Every other
+// a jitter of up to a quarter of that delay (at least JITTER_MS), so jobs
+// refused together do not return together. A request that got no answer at
+// all (DNS, a reset connection) is retried like a 503. Every other
 // status fails at once: a 401/403 is a missing or narrower trust binding, and
 // waiting cannot grant one. Re-sending the exchange is safe because it only
 // mints a fresh token from the same JWT.
@@ -20,6 +22,7 @@ const MAX_ATTEMPTS = 4;
 const DEFAULT_DELAY_MS = 10_000;
 const MAX_DELAY_MS = 60_000;
 const JITTER_MS = 5_000;
+const JITTER_SHARE = 0.25;
 
 // The delay a refused response asks for, in milliseconds, capped so a hostile
 // or mistaken value cannot hold a runner. Retry-After may also be an HTTP
@@ -52,11 +55,23 @@ function failure(status, text, attempts) {
 // Error whose message is the line to fail the step with.
 async function exchange({ url, jwt, body, fetch, sleep, random = Math.random, log = () => {} }) {
   for (let attempt = 1; ; attempt += 1) {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
-      body: body || '{}',
-    });
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+        body: body || '{}',
+      });
+    } catch (err) {
+      // No answer at all: the same transient class as a 503, but with nothing
+      // to read a delay from. Keep the cause's code, which `fetch failed` hides.
+      const why = [err.message, err.cause?.code || err.cause?.message].filter(Boolean).join(': ');
+      if (attempt >= MAX_ATTEMPTS) {
+        throw new Error(`artify-setup: token exchange got no answer after ${attempt} attempt(s) (${why}). Re-run the job.`);
+      }
+      await wait(DEFAULT_DELAY_MS, `got no answer (${why})`, attempt, { sleep, random, log });
+      continue;
+    }
     const text = await res.text();
     if (res.ok) {
       let data;
@@ -67,11 +82,15 @@ async function exchange({ url, jwt, body, fetch, sleep, random = Math.random, lo
     if (!RETRYABLE.has(res.status) || attempt >= MAX_ATTEMPTS) {
       throw new Error(failure(res.status, text, attempt));
     }
-    const wait = delayFor(res, text) + Math.floor(random() * JITTER_MS);
-    log(`artify-setup: token exchange answered ${res.status}; retrying in ${Math.round(wait / 1000)}s ` +
-      `(attempt ${attempt + 1} of ${MAX_ATTEMPTS})`);
-    await sleep(wait);
+    await wait(delayFor(res, text), `answered ${res.status}`, attempt, { sleep, random, log });
   }
+}
+
+async function wait(delay, what, attempt, { sleep, random, log }) {
+  const ms = delay + Math.floor(random() * Math.max(JITTER_MS, delay * JITTER_SHARE));
+  log(`artify-setup: token exchange ${what}; retrying in ${Math.round(ms / 1000)}s ` +
+    `(attempt ${attempt + 1} of ${MAX_ATTEMPTS})`);
+  await sleep(ms);
 }
 
 // The github-script entry point.
@@ -99,4 +118,4 @@ async function run({ core }) {
   core.info(`artify-setup: exchanged OIDC token for an opaque token (scopes ${scopes}; expires ${data.expires_at || 'n/a'})`);
 }
 
-module.exports = { run, exchange, delayFor, MAX_ATTEMPTS, MAX_DELAY_MS, JITTER_MS };
+module.exports = { run, exchange, delayFor, MAX_ATTEMPTS, MAX_DELAY_MS, DEFAULT_DELAY_MS, JITTER_MS };

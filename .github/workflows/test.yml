@@ -1,7 +1,8 @@
 name: test
 
-# Runs test.sh: the exchange body request.sh builds and the client
-# configuration configure.sh writes, for every ecosystem, layout and token input.
+# Runs test.sh (the exchange body request.sh builds, exchange.js and its retry,
+# and the client configuration configure.sh writes, for every ecosystem, layout
+# and token input), and the smoke job: the action end to end against a stub.
 
 on:
   push:
@@ -34,3 +35,50 @@ jobs:
           node-version: '22'
       - name: Run tests
         run: bash test.sh
+
+  # The action end to end, as a consumer runs it: `uses: ./` mints a real OIDC
+  # token and exchanges it against a stub that refuses once with a 429, so the
+  # step wiring (action.yml loading exchange.js from this action's directory
+  # through actions/github-script) and the retry are both exercised with the
+  # runner's own fetch. The JWT goes only to 127.0.0.1. Skipped for a fork's
+  # pull request, which cannot mint an OIDC token.
+  smoke:
+    name: exchange smoke (uses ./, a 429 then a token)
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    runs-on: ${{ vars.CI_RUNNER_DEFAULT || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Start the stub exchange endpoint
+        run: |
+          node testdata/smoke-server.js 18471 "$RUNNER_TEMP/smoke.log" &
+          for _ in $(seq 50); do
+            if node -e "require('net').connect(18471,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"; then exit 0; fi
+            sleep 0.1
+          done
+          echo "::error::the stub never listened"; exit 1
+      - id: exchange
+        uses: ./
+        with:
+          ecosystem: generic
+          registry-url: https://generic.example.invalid
+          token-mode: exchange
+          exchange-url: http://127.0.0.1:18471/-/oidc/token
+          export: 'false'
+      - name: The token arrived on the second request, each with a Bearer JWT and a JSON body
+        env:
+          TOKEN: ${{ steps.exchange.outputs.token }}
+        run: |
+          cat "$RUNNER_TEMP/smoke.log"
+          [ "$TOKEN" = smoke-token ] || { echo "::error::token output was not the stub's"; exit 1; }
+          [ "$(wc -l < "$RUNNER_TEMP/smoke.log")" -eq 2 ] || { echo "::error::expected exactly two requests"; exit 1; }
+          ! grep -v 'bearer=true json=true POST /-/oidc/token$' "$RUNNER_TEMP/smoke.log" \
+            || { echo "::error::a request lacked the Bearer JWT or a JSON body"; exit 1; }

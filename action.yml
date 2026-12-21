@@ -102,9 +102,14 @@ runs:
         SCOPES: ${{ inputs.scopes }}
         TTL_SECONDS: ${{ inputs.ttl-seconds }}
         EXPORT: ${{ inputs.export }}
+      # Also hand the exchange step this action's directory as this shell sees
+      # it: in a `container:` job a shell step's $GITHUB_ACTION_PATH is the path
+      # inside the container, where `${{ github.action_path }}` can name the
+      # host's, and actions/github-script runs inside the container.
       run: |
         out="$(bash "$GITHUB_ACTION_PATH/request.sh")"
         printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
+        printf 'action_path=%s\n' "$GITHUB_ACTION_PATH" >> "$GITHUB_OUTPUT"
 
     # Request an OIDC token bound to the Artify audience. It is an output only:
     # nothing reaches the environment until the export step below, so in
@@ -128,10 +133,11 @@ runs:
         REGISTRY_URL: ${{ inputs.registry-url }}
         OIDC_JWT: ${{ steps.token.outputs.token }}
         EXCHANGE_BODY: ${{ steps.request.outputs.body }}
-        ACTION_PATH: ${{ github.action_path }}
-      # exchange.js retries a rate limit (429) and an unavailable edge (502-504)
-      # after the delay the server names, up to four attempts; every other
-      # status fails at once. Tested by exchange.test.js (just test).
+        ACTION_PATH: ${{ steps.request.outputs.action_path }}
+      # exchange.js retries a rate limit (429), an unavailable edge (502-504)
+      # and a request that never got an answer, after the delay the server
+      # names, up to four attempts; every other status fails at once. Tested by
+      # exchange.test.js (just test) and end to end by test.yml's smoke job.
       with:
         script: |
           const { run } = require(require('path').join(process.env.ACTION_PATH, 'exchange.js'));
