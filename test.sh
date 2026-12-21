@@ -393,6 +393,12 @@ t_action_requests_the_audience_the_registry_accepts() {
     | grep -qx "    default: 'https://artify.monster'"
 }
 
+# exchange.js (the OIDC exchange and its rate-limit retry) is JavaScript, so its
+# cases live in exchange.test.js; a failure there fails this suite.
+t_exchange_retries_rate_limits_and_nothing_else() {
+  node "$here/exchange.test.js" >"$sandbox/exchange.out" 2>&1 || { cat "$sandbox/exchange.out" >&2; return 1; }
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do check "${t#t_}" "$t"; done
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
