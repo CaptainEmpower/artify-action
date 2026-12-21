@@ -128,29 +128,14 @@ runs:
         REGISTRY_URL: ${{ inputs.registry-url }}
         OIDC_JWT: ${{ steps.token.outputs.token }}
         EXCHANGE_BODY: ${{ steps.request.outputs.body }}
+        ACTION_PATH: ${{ github.action_path }}
+      # exchange.js retries a rate limit (429) and an unavailable edge (502-504)
+      # after the delay the server names, up to four attempts; every other
+      # status fails at once. Tested by exchange.test.js (just test).
       with:
         script: |
-          const jwt = process.env.OIDC_JWT;
-          // Build the default via the URL API so a trailing slash on registry-url
-          // can't produce a non-canonical `//-/oidc/token` path.
-          const exchangeUrl = process.env.EXCHANGE_URL || new URL('/-/oidc/token', process.env.REGISTRY_URL).toString();
-          const res = await fetch(exchangeUrl, {
-            method: 'POST',
-            headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
-            body: process.env.EXCHANGE_BODY || '{}',
-          });
-          const text = await res.text();
-          if (!res.ok) {
-            core.setFailed(`artify-setup: token exchange failed (${res.status}): ${text}. This job needs a trust binding granting the requested scopes to ${process.env.GITHUB_REPOSITORY} for ${process.env.GITHUB_REF}.`);
-            return;
-          }
-          let data;
-          try { data = JSON.parse(text); } catch { core.setFailed('artify-setup: exchange response was not JSON'); return; }
-          if (!data.token) { core.setFailed('artify-setup: exchange response missing token'); return; }
-          core.setSecret(data.token);
-          core.setOutput('token', data.token);
-          const scopes = Array.isArray(data.scopes) ? data.scopes.join(', ') : 'n/a';
-          core.info(`artify-setup: exchanged OIDC token for an opaque token (scopes ${scopes}; expires ${data.expires_at || 'n/a'})`);
+          const { run } = require(require('path').join(process.env.ACTION_PATH, 'exchange.js'));
+          await run({ core });
 
     - name: Configure registry client
       # Gate on request.sh's normalized flag, never the raw input, so an explicit
