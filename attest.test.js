@@ -266,7 +266,10 @@ const cases = {
       'cargo/registry/cache/a': '', 'home/x': '',
     });
     const env = cargoEnv(path.join(root, 'home'), { CARGO_HOME: path.join(root, 'cargo'), CARGO_REGISTRIES_ARTIFY_INDEX: 'i', CARGO_REGISTRIES_ARTIFY_TOKEN: SECRET });
-    assert.deepEqual(fs.readdirSync(env.CARGO_HOME).sort(), ['config.toml', 'registry']);
+    assert.deepEqual(fs.readdirSync(env.CARGO_HOME).sort(), ['config.toml', 'git', 'registry']);
+    // Crates downloaded after this point are seen too, on a runner that had none.
+    write(root, { 'cargo/git/db/later': '' });
+    assert.ok(fs.existsSync(path.join(env.CARGO_HOME, 'git/db/later')));
     const config = fs.readFileSync(path.join(env.CARGO_HOME, 'config.toml'), 'utf8');
     assert.ok(!config.includes(SECRET) && config.includes('index = "sparse+https://x/"') && config.includes('index = "y"'));
     assert.equal(env.CARGO_REGISTRIES_ARTIFY_INDEX, 'i');

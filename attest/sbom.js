@@ -226,7 +226,9 @@ function cargoEnv(home, env = process.env) {
   const cargoHome = path.join(home, 'cargo');
   fs.mkdirSync(cargoHome, { recursive: true });
   for (const dir of ['registry', 'git']) {
-    if (fs.existsSync(path.join(own, dir))) fs.symlinkSync(path.join(own, dir), path.join(cargoHome, dir), 'junction');
+    // On a fresh runner neither exists until `cargo fetch` fills it, after this.
+    fs.mkdirSync(path.join(own, dir), { recursive: true });
+    fs.symlinkSync(path.join(own, dir), path.join(cargoHome, dir), 'junction');
   }
   for (const file of ['config.toml', 'config']) {
     if (!fs.existsSync(path.join(own, file))) continue;
