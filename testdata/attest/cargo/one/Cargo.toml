@@ -1,0 +1,11 @@
+[package]
+name = "acme-one"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+acme_two = { path = "../two", version = "0.2.0" }
+itoa = "1"
+
+[dev-dependencies]
+fnv = "1"

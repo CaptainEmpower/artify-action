@@ -1,0 +1,370 @@
+// Tests the attest action: what it plans, what its generators can see, and how
+// it attaches. No network and no real waiting: the generators are small
+// scripts, cargo is a stub, and the store answers from a script. The real
+// generators and hashes run in test.yml's `attest smoke` job.
+// Run: node attest.test.js (test.sh runs it too).
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
+const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
+const { fetchTool, TOOLS } = require('./attest/tools.js');
+
+const SECRET = 'publish-token-1f9c';
+const sandbox = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'attest-test-')));
+const write = (root, files) => {
+  for (const [name, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), typeof content === 'string' ? content : JSON.stringify(content));
+  }
+  return root;
+};
+const INPUTS = {
+  ecosystem: 'npm', tenant: 'acme', workingDirectory: '.', packages: '', sbom: 'true',
+  sbomFile: '', provenanceBundle: '', onFailure: 'warn',
+};
+
+// A generator that records its environment, arguments and directory, then
+// prints `bom` (or writes it where cargo-cyclonedx would).
+function fakeTool(dir, { bom, fail, cargoCrates }) {
+  const seen = path.join(dir, 'seen.json');
+  const script = path.join(dir, 'generator.js');
+  fs.writeFileSync(script, `#!${process.execPath}
+    const fs = require('fs');
+    const files = fs.existsSync('package.json') ? { manifest: JSON.parse(fs.readFileSync('package.json')), entries: fs.readdirSync('.') } : {};
+    const cargoHome = process.env.CARGO_HOME && fs.readdirSync(process.env.CARGO_HOME);
+    fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ env: process.env, args: process.argv.slice(2), cargoHome, ...files }));
+    if (${JSON.stringify(fail ?? '')}) { console.error(${JSON.stringify(fail ?? '')}); process.exit(1); }
+    const crates = ${JSON.stringify(cargoCrates ?? null)};
+    const name = process.argv[process.argv.indexOf('--override-filename') + 1];
+    if (crates) for (const c of crates) fs.writeFileSync(c.dir + '/' + name + '.json', JSON.stringify(c.bom));
+    else console.log(${JSON.stringify(JSON.stringify(bom ?? null))});`);
+  fs.chmodSync(script, 0o755);
+  return { fetchTool: async () => script, seen: () => JSON.parse(fs.readFileSync(seen, 'utf8')) };
+}
+
+const component = (name, version) => ({ 'bom-ref': `${name}@${version}`, name: name.split('/').pop(), version, purl: `pkg:npm/${name.replace('@', '%40')}@${version}`, scope: 'required' });
+const bomOf = (subject, components) => ({
+  bomFormat: 'CycloneDX', specVersion: '1.5', serialNumber: 'urn:uuid:random',
+  metadata: { timestamp: 'now', component: subject }, components, dependencies: [{ ref: subject['bom-ref'] }],
+});
+const UI = { name: '@acme/ui', version: '1.2.0', dependencies: { ms: '2.1.3' } };
+const UI_BOM = bomOf({ ...component('@acme/ui', '1.2.0'), name: 'copy' }, [component('ms', '2.1.3')]);
+const UI_LOCK = { lockfileVersion: 3, packages: { '': { name: '@acme/ui', version: '1.2.0' } } };
+
+async function planned(root, inputs, tool = {}) {
+  const temp = sandbox();
+  const generator = fakeTool(temp, tool);
+  const result = await plan({ ...INPUTS, ...inputs }, { temp, workspace: root, fetchTool: generator.fetchTool });
+  return { ...result, seen: generator.seen, document: (i = 0) => JSON.parse(fs.readFileSync(result.subjects[i].documents[0].file, 'utf8')) };
+}
+
+async function withEnv(vars, fn) {
+  const before = { ...process.env };
+  Object.assign(process.env, vars);
+  try {
+    return await fn();
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in before)) delete process.env[k];
+    Object.assign(process.env, before);
+  }
+}
+
+// Every name the root action, npm, cargo or GitHub puts a credential under,
+// and one nobody has thought of.
+const CREDENTIALS = Object.fromEntries([
+  'ARTIFY_TOKEN', 'ATTEST_TOKEN', 'NPM_TOKEN', 'NODE_AUTH_TOKEN', 'CARGO_REGISTRY_TOKEN',
+  'CARGO_REGISTRIES_ARTIFY_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'INPUT_GITHUB-TOKEN', 'SOMETHING_ELSE',
+  'npm_config_//npm.artify.monster/:_authToken',
+].map((name) => [name, SECRET]));
+
+function assertNoToken(seen) {
+  assert.ok(!JSON.stringify(seen).includes(SECRET), `the generator saw the token: ${JSON.stringify(seen)}`);
+}
+
+// A store that answers each request with the next scripted response.
+function store(responses) {
+  const calls = [];
+  const slept = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, init });
+    const r = responses[Math.min(calls.length, responses.length) - 1];
+    if (r instanceof Error) throw r;
+    return new Response(JSON.stringify(r.body ?? {}), { status: r.status, headers: r.headers });
+  };
+  return { calls, slept, io: { fetch, sleep: async (ms) => { slept.push(ms); }, random: () => 0 } };
+}
+
+const TARGET = { base: '', tenant: 'acme', ecosystem: 'npm', token: SECRET };
+function onePlan(kind = 'SBOM') {
+  const file = path.join(write(sandbox(), { 'doc.json': { a: 1 } }), 'doc.json');
+  return { subjects: [{ name: '@acme/ui', version: '1.2.0', documents: [{ kind, file }] }], problems: [] };
+}
+
+function fakeCargo(root, crates) {
+  const bin = path.join(root, 'bin');
+  const packages = crates.map((c) => ({
+    name: c.name, version: c.version, publish: c.publish ?? null, dependencies: c.dependencies ?? [],
+    manifest_path: path.join(root, 'ws', c.dir, 'Cargo.toml'),
+  }));
+  write(root, { 'bin/cargo': `#!${process.execPath}
+    require('fs').appendFileSync(${JSON.stringify(path.join(root, 'cargo.log'))}, JSON.stringify({ command: process.argv[2], env: process.env }) + '\\n');
+    if (process.argv[2] === 'metadata') console.log(${JSON.stringify(JSON.stringify({ packages, workspace_root: path.join(root, 'ws') }))});` });
+  fs.chmodSync(path.join(bin, 'cargo'), 0o755);
+  for (const c of crates) write(root, { [`ws/${c.dir}/Cargo.toml`]: '' });
+  write(root, { 'ws/Cargo.toml': '', 'ws/Cargo.lock': '' });
+  const cargoCrates = crates.map((c) => ({
+    dir: path.join(root, 'ws', c.dir),
+    bom: {
+      bomFormat: 'CycloneDX', specVersion: '1.6', metadata: { component: { name: c.name, 'bom-ref': `path+file://${root}/ws/${c.dir}#${c.version}` } },
+      components: [{ name: 'itoa', purl: 'pkg:cargo/itoa@1.0.0' }],
+    },
+  }));
+  return { ws: path.join(root, 'ws'), cargoCrates, env: { PATH: `${bin}${path.delimiter}${process.env.PATH}` } };
+}
+const ONE = { name: 'acme-one', version: '0.1.0', dir: 'one' };
+const TWO = { name: 'acme_two', version: '0.2.0', dir: 'two' };
+
+const cases = {
+  async 'an npm SBOM is planned under the full scoped name, the same bytes for the same commit'() {
+    const root = write(sandbox(), { 'package.json': UI, 'package-lock.json': UI_LOCK });
+    const r = await planned(root, {}, { bom: UI_BOM });
+    assert.deepEqual(r.problems, []);
+    assert.equal(r.subjects[0].name, '@acme/ui');
+    assert.equal(r.document().metadata.component.name, '@acme/ui');
+    assert.ok(!('serialNumber' in r.document()) && !('timestamp' in r.document().metadata));
+  },
+
+  async 'the generator sees no credential, and not the home directory'() {
+    const root = write(sandbox(), {
+      'package.json': { ...UI, packageManager: 'npm@1.0.0', scripts: { x: 'y' } },
+      'package-lock.json': UI_LOCK, '.npmrc': `//npm.artify.monster/:_authToken=${SECRET}`,
+    });
+    const r = await withEnv(CREDENTIALS, () => planned(root, {}, { bom: UI_BOM }));
+    assert.deepEqual(r.problems, []);
+    const seen = r.seen();
+    assertNoToken(seen);
+    assert.notEqual(seen.env.HOME, os.homedir());
+    assert.deepEqual(seen.entries.sort(), ['package-lock.json', 'package.json']);
+    assert.ok(!('packageManager' in seen.manifest));
+  },
+
+  async 'a workspace of an npm repository becomes the subject of its own SBOM'() {
+    const root = write(sandbox(), {
+      'package.json': { private: true, workspaces: ['packages/*'] },
+      'package-lock.json': { packages: { '': {}, 'node_modules/@acme/ui': { link: true, resolved: 'packages/ui' } } },
+      'packages/ui/package.json': UI,
+    });
+    const bom = bomOf(component('root', '0.0.0'), [component('ms', '2.1.3'), component('@acme/ui', '1.2.0')]);
+    const r = await planned(root, { workingDirectory: 'packages/ui' }, { bom });
+    assert.deepEqual(r.problems, []);
+    assert.ok(r.seen().args.includes('--workspace=packages/ui'));
+    assert.equal(r.seen().manifest.version, '0.0.0');
+    assert.equal(r.document().metadata.component.name, '@acme/ui');
+    assert.deepEqual(r.document().components.map((c) => c.name), ['ms']);
+    assert.deepEqual(r.document().dependencies, []);
+  },
+
+  async 'a pnpm workspace package is selected by its directory'() {
+    const root = write(sandbox(), {
+      'package.json': { private: true }, 'packages/ui/package.json': UI,
+      'pnpm-lock.yaml': "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/ui:\n    dependencies:\n      ms:\n        version: 2.1.3\n\npackages:\n",
+    });
+    const r = await planned(root, { workingDirectory: 'packages/ui' }, { bom: UI_BOM });
+    assert.deepEqual(r.problems, []);
+    assert.deepEqual(r.seen().args.slice(0, 2), ['--filter', './packages/ui']);
+    assert.ok(r.seen().args.includes('--prod') && r.seen().args.includes('1.6'));
+  },
+
+  'pnpm importers are read with their quotes and empty bodies'() {
+    assert.deepEqual(pnpmImporters("importers:\n\n  .:\n    dependencies:\n      a:\n        version: 1\n\n  'apps/@x': {}\n\npackages:\n\n  b@1: {}\n"), ['.', 'apps/@x']);
+    assert.deepEqual(pnpmImporters('dependencies:\n  a: 1\n'), ['.']);
+  },
+
+  async 'what cannot be generated is a problem that says why, and never an empty plan'() {
+    const table = [
+      [{ 'package.json': UI }, {}, /no npm or pnpm lockfile/],
+      [{ 'package.json': UI, 'yarn.lock': '' }, {}, /not yarn's.*sbom-file/],
+      [{ 'package.json': UI, 'package-lock.json': UI_LOCK, 'pnpm-lock.yaml': '' }, {}, /does not say which one/],
+      [{ 'package.json': UI, 'package-lock.json': UI_LOCK }, { fail: 'npm error broken' }, /npm error broken/],
+      [{ 'package.json': UI, 'package-lock.json': UI_LOCK }, { bom: { ...UI_BOM, components: [] } }, /lists no component/],
+    ];
+    for (const [files, tool, reason] of table) {
+      const r = await planned(write(sandbox(), files), {}, tool);
+      assert.equal(r.problems.length, 1);
+      assert.match(r.problems[0], reason);
+      assert.deepEqual(r.subjects[0].documents, []);
+    }
+  },
+
+  async 'a failed SBOM does not stop the provenance'() {
+    const root = write(sandbox(), { 'package.json': UI, 'bundle.json': {} });
+    const r = await planned(root, { provenanceBundle: 'bundle.json' });
+    assert.equal(r.problems.length, 1);
+    assert.deepEqual(r.subjects[0].documents.map((d) => d.kind), ['provenance']);
+  },
+
+  async 'an SBOM of your own is attached as it is, and a missing one is a problem'() {
+    const root = write(sandbox(), { 'package.json': UI, 'my.json': { spdxVersion: 'SPDX-2.3' } });
+    const r = await planned(root, { sbomFile: 'my.json' });
+    assert.deepEqual(r.subjects[0].documents, [{ kind: 'SBOM', file: path.join(root, 'my.json') }]);
+    assert.match((await planned(root, { sbomFile: 'gone.json' })).problems[0], /gone\.json does not exist/);
+  },
+
+  async 'a mistake in the inputs fails the step'() {
+    const root = write(sandbox(), { 'package.json': UI });
+    const table = [
+      [{ ecosystem: 'pypi' }, /does not support ecosystem 'pypi'/],
+      [{ ecosystem: 'agent' }, /artify-cli attestation attach/],
+      [{ tenant: 'a/b' }, /tenant must be/],
+      [{ sbom: 'no' }, /sbom must be/],
+      [{ onFailure: 'ignore' }, /on-failure must be/],
+      [{ sbom: 'false' }, /nothing to attach/],
+      [{ packages: 'a' }, /packages is for cargo/],
+      [{ workingDirectory: 'gone' }, /does not exist/],
+      [{ ecosystem: 'cargo' }, /no Cargo\.toml/],
+    ];
+    for (const [inputs, reason] of table) {
+      await assert.rejects(planned(root, inputs), (err) => err instanceof ConfigError && reason.test(err.message));
+    }
+  },
+
+  async 'every named crate of a cargo workspace gets its own SBOM, without the checkout path'() {
+    const root = sandbox();
+    const cargo = fakeCargo(root, [ONE, TWO]);
+    const r = await withEnv({ ...cargo.env, ...CREDENTIALS }, () =>
+      planned(cargo.ws, { ecosystem: 'cargo', packages: 'acme-one,\nacme_two' }, cargo));
+    assert.deepEqual(r.problems, []);
+    assert.deepEqual(r.subjects.map((s) => s.name), ['acme-one', 'acme_two']);
+    assert.equal(r.document(1).metadata.component['bom-ref'], 'path+file:///two#0.2.0');
+    assertNoToken(r.seen());
+    assert.equal(r.seen().env.CARGO_NET_OFFLINE, 'true');
+    assert.deepEqual(fs.readdirSync(path.join(cargo.ws, 'one')), ['Cargo.toml'], 'left a file in the checkout');
+    const log = fs.readFileSync(path.join(root, 'cargo.log'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual([...new Set(log.filter((l) => l.env.ARTIFY_TOKEN).map((l) => l.command))], ['fetch']);
+  },
+
+  async 'a cargo workspace with several publishable crates asks which, and one is enough'() {
+    const root = sandbox();
+    const cargo = fakeCargo(root, [ONE, TWO]);
+    await withEnv(cargo.env, () => assert.rejects(planned(cargo.ws, { ecosystem: 'cargo' }, cargo), /acme-one, acme_two.*packages/));
+    await withEnv(cargo.env, () => assert.rejects(planned(cargo.ws, { ecosystem: 'cargo', packages: 'nope' }, cargo), /names nope/));
+    const inCrate = await withEnv(cargo.env, () => planned(cargo.ws, { ecosystem: 'cargo', workingDirectory: 'two' }, cargo));
+    assert.deepEqual(inCrate.subjects.map((s) => s.name), ['acme_two']);
+    const single = fakeCargo(sandbox(), [ONE, { ...TWO, publish: [] }]);
+    const r = await withEnv(single.env, () => planned(single.ws, { ecosystem: 'cargo' }, single));
+    assert.deepEqual(r.subjects.map((s) => s.name), ['acme-one']);
+  },
+
+  'the generator\'s CARGO_HOME has the registries but no credentials'() {
+    const root = write(sandbox(), {
+      'cargo/credentials.toml': `[registries.artify]\ntoken = "${SECRET}"`,
+      'cargo/config.toml': `[registries.artify]\nindex = "sparse+https://x/"\ntoken = "${SECRET}"\n[registries]\nb = { index = "y", token = '${SECRET}' }`,
+      'cargo/registry/cache/a': '', 'home/x': '',
+    });
+    const env = cargoEnv(path.join(root, 'home'), { CARGO_HOME: path.join(root, 'cargo'), CARGO_REGISTRIES_ARTIFY_INDEX: 'i', CARGO_REGISTRIES_ARTIFY_TOKEN: SECRET });
+    assert.deepEqual(fs.readdirSync(env.CARGO_HOME).sort(), ['config.toml', 'registry']);
+    const config = fs.readFileSync(path.join(env.CARGO_HOME, 'config.toml'), 'utf8');
+    assert.ok(!config.includes(SECRET) && config.includes('index = "sparse+https://x/"') && config.includes('index = "y"'));
+    assert.equal(env.CARGO_REGISTRIES_ARTIFY_INDEX, 'i');
+    assertNoToken(env);
+  },
+
+  async 'a tool that does not match its hash is never run'() {
+    const s = store([{ status: 200, body: 'not npm' }]);
+    await assert.rejects(fetchTool('npm', sandbox(), {}, s.io), /does not match its pinned hash/);
+    for (const targets of Object.values(TOOLS)) {
+      for (const t of Object.values(targets)) assert.match(t.integrity, /^sha(256-[\w+/]{43}=|512-[\w+/]{86}==)$/);
+    }
+  },
+
+  'package names are encoded as one path segment'() {
+    const url = (name, base = '') => storeUrl(base, { tenant: 'acme', ecosystem: 'npm', name, version: '1.0.0+b' });
+    assert.equal(url('@acme/ui'), 'https://attestations.artify.monster/t/acme/attestations/npm/%40acme%2Fui/1.0.0%2Bb');
+    assert.equal(url('ui', 'http://127.0.0.1:1/'), 'http://127.0.0.1:1/t/acme/attestations/npm/ui/1.0.0%2Bb');
+    assert.throws(() => url('ui', 'http://attestations.example'), /https/);
+  },
+
+  async 'an attach PUTs the exact bytes with the token'() {
+    const s = store([{ status: 201 }]);
+    const r = await attachAll(onePlan(), TARGET, s.io);
+    assert.deepEqual(r, { done: ['SBOM of @acme/ui@1.2.0 attached'], problems: [] });
+    const [{ init }] = s.calls;
+    assert.equal(init.method, 'PUT');
+    assert.equal(init.headers.authorization, `Bearer ${SECRET}`);
+    assert.equal(init.redirect, 'manual');
+    assert.equal(init.body.toString(), '{"a":1}');
+    assert.deepEqual((await attachAll(onePlan(), TARGET, store([{ status: 200 }]).io)).done, ['SBOM of @acme/ui@1.2.0 already attached']);
+  },
+
+  async 'a 429, a 503 and no answer are retried as an exchange is; others are not'() {
+    const limited = { status: 429, body: { error: { code: 'RATE_LIMIT_EXCEEDED', retryAfter: 46 } } };
+    const s = store([limited, { status: 503, headers: { 'retry-after': '3' } }, new Error('reset'), { status: 201 }]);
+    assert.deepEqual((await attachAll(onePlan(), TARGET, s.io)).problems, []);
+    assert.deepEqual(s.slept, [46_000, 3_000, 10_000]);
+
+    const still = store([limited]);
+    assert.match((await attachAll(onePlan(), TARGET, still.io)).problems[0], /answered 429 after 4 attempts: RATE_LIMIT_EXCEEDED/);
+    assert.equal(still.calls.length, 4);
+    const silent = store([new Error('reset')]);
+    assert.match((await attachAll(onePlan(), TARGET, silent.io)).problems[0], /no answer after 4 attempt/);
+
+    for (const status of [302, 400, 401, 403, 404, 409, 413, 415, 422, 500]) {
+      const once = store([{ status }]);
+      assert.equal((await attachAll(onePlan(), TARGET, once.io)).problems.length, 1);
+      assert.equal(once.calls.length, 1, `retried a ${status}`);
+    }
+  },
+
+  async 'a 404 and a 422 say what to do, in the store\'s words too, and the rest is still attached'() {
+    const p = onePlan('provenance');
+    p.subjects[0].documents.push({ ...p.subjects[0].documents[0], kind: 'SBOM' });
+    const s = store([{ status: 422, body: { error: 'subject_mismatch', message: 'digest x is not y' } }, { status: 201 }]);
+    const r = await attachAll(p, TARGET, s.io);
+    assert.match(r.problems[0], /^provenance of @acme\/ui@1\.2\.0 not attached.*422: subject_mismatch: digest x is not y.*exact file/);
+    assert.deepEqual(r.done, ['SBOM of @acme/ui@1.2.0 attached']);
+    const missing = await attachAll(onePlan(), TARGET, store([{ status: 404, body: { error: 'not_found', message: 'none' } }]).io);
+    assert.match(missing.problems[0], /404: not_found: none.*after the publish step/);
+  },
+
+  async 'a failed attach warns by default and fails the step when asked; no token always fails'() {
+    const attempt = async (vars, p) => {
+      const file = path.join(write(sandbox(), { 'plan.json': p }), 'plan.json');
+      const out = { outputs: {}, warnings: [], errors: [], failed: null };
+      const core = {
+        setOutput: (k, v) => { out.outputs[k] = v; }, setSecret() {}, notice() {},
+        warning: (m) => out.warnings.push(m), error: (m) => out.errors.push(m), setFailed: (m) => { out.failed = m; },
+      };
+      await withEnv({ ATTEST_PLAN: file, ATTEST_TENANT: 'acme', ATTEST_ECOSYSTEM: 'npm', ATTEST_TOKEN: '', ARTIFY_TOKEN: '', ...vars }, () => attachRun({ core }));
+      return out;
+    };
+    const broken = { subjects: [], problems: ['no SBOM was generated: x'] };
+    const warned = await attempt({ ARTIFY_TOKEN: SECRET, ATTEST_ON_FAILURE: 'warn' }, broken);
+    assert.equal(warned.failed, null);
+    assert.equal(warned.outputs.attached, 'false');
+    assert.equal(warned.warnings.length, 2);
+    const failed = await attempt({ ATTEST_TOKEN: SECRET, ATTEST_ON_FAILURE: 'fail' }, broken);
+    assert.match(failed.failed, /the package is published/);
+    assert.equal(failed.errors.length, 1);
+    assert.match((await attempt({ ATTEST_ON_FAILURE: 'warn' }, broken)).failed, /no token/);
+    assert.equal((await attempt({ ATTEST_TOKEN: SECRET }, { subjects: [], problems: [] })).outputs.attached, 'true');
+  },
+};
+
+(async () => {
+  let failed = 0;
+  for (const [name, test] of Object.entries(cases)) {
+    try {
+      await test();
+      console.log(`ok   ${name}`);
+    } catch (err) {
+      failed += 1;
+      console.log(`FAIL ${name}\n${err.stack}`);
+    }
+  }
+  console.log(`${Object.keys(cases).length - failed} passed, ${failed} failed`);
+  process.exitCode = failed ? 1 : 0;
+})();

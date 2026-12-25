@@ -1,0 +1,102 @@
+name: 'Artify Attest'
+description: >
+  Attach an SBOM, and optionally build provenance, to an npm package or crate
+  you just published to Artify. Use it after the publish step.
+
+inputs:
+  ecosystem:
+    description: 'npm | cargo. Any other fails the step: the attestation store does not serve it.'
+    required: true
+  tenant:
+    description: 'Your Artify tenant: the <tenant> of the registry URL, /t/<tenant>.'
+    required: true
+  token:
+    description: >-
+      Credential with packages:write, e.g. the `token` output of the
+      artify-action step. Empty uses the ARTIFY_TOKEN that step exports.
+    required: false
+    default: ''
+  working-directory:
+    description: 'Directory of the published package (its package.json or Cargo.toml), relative to the workspace.'
+    required: false
+    default: '.'
+  packages:
+    description: >-
+      cargo only: the crates you published from this workspace, separated by
+      spaces, commas or newlines. Empty takes the crate in working-directory, or
+      the workspace's only publishable crate.
+    required: false
+    default: ''
+  sbom:
+    description: "'true' (default): generate and attach a CycloneDX SBOM of the production dependencies. 'false': attach none."
+    required: false
+    default: 'true'
+  sbom-file:
+    description: 'Attach this CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON file instead of generating one. Relative to the workspace.'
+    required: false
+    default: ''
+  provenance-bundle:
+    description: 'Attach this Sigstore bundle, e.g. the `bundle-path` output of actions/attest-build-provenance. Empty attaches none.'
+    required: false
+    default: ''
+  on-failure:
+    description: >-
+      'warn' (default): when something cannot be generated or attached, say so in
+      a warning and keep the job green, because the package is already published.
+      'fail': fail the step. A mistake in these inputs always fails it.
+    required: false
+    default: 'warn'
+  attestations-url:
+    description: 'Base URL of the attestation store.'
+    required: false
+    default: 'https://attestations.artify.monster'
+
+outputs:
+  attached:
+    description: "'true' when everything asked for is attached, else 'false'."
+    value: ${{ steps.attach.outputs.attached }}
+
+runs:
+  using: 'composite'
+  steps:
+    # This action's directory as a step sees it; see the root action.yml.
+    - id: path
+      shell: bash
+      run: printf 'action_path=%s\n' "$GITHUB_ACTION_PATH" >> "$GITHUB_OUTPUT"
+
+    # Generates; is not given the token. The job's environment may hold it all
+    # the same, so sbom.js starts the generators with an allow-listed one.
+    - name: Generate the SBOM
+      id: plan
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+      env:
+        ACTION_PATH: ${{ steps.path.outputs.action_path }}
+        ATTEST_ECOSYSTEM: ${{ inputs.ecosystem }}
+        ATTEST_TENANT: ${{ inputs.tenant }}
+        ATTEST_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        ATTEST_PACKAGES: ${{ inputs.packages }}
+        ATTEST_SBOM: ${{ inputs.sbom }}
+        ATTEST_SBOM_FILE: ${{ inputs.sbom-file }}
+        ATTEST_PROVENANCE_BUNDLE: ${{ inputs.provenance-bundle }}
+        ATTEST_ON_FAILURE: ${{ inputs.on-failure }}
+      with:
+        script: |
+          const { run } = require(require('path').join(process.env.ACTION_PATH, 'sbom.js'));
+          await run({ core });
+
+    # Holds the token; runs no other program.
+    - name: Attach to the published version
+      id: attach
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+      env:
+        ACTION_PATH: ${{ steps.path.outputs.action_path }}
+        ATTEST_PLAN: ${{ steps.plan.outputs.plan }}
+        ATTEST_ECOSYSTEM: ${{ inputs.ecosystem }}
+        ATTEST_TENANT: ${{ inputs.tenant }}
+        ATTEST_TOKEN: ${{ inputs.token }}
+        ATTEST_URL: ${{ inputs.attestations-url }}
+        ATTEST_ON_FAILURE: ${{ inputs.on-failure || 'warn' }}
+      with:
+        script: |
+          const { run } = require(require('path').join(process.env.ACTION_PATH, 'attach.js'));
+          await run({ core });

@@ -1,0 +1,83 @@
+// The SBOM generators, each pinned to one version and the hash of its archive.
+// They are downloaded and unpacked, never installed: no package manager, no
+// install script and no dependency resolution runs. To update one, change its
+// version and every hash with it (npm: `npm view <pkg>@<version> dist.integrity`;
+// cargo-cyclonedx: the release's .sha256 files, hex turned into base64).
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const { request } = require('./request.js');
+
+const PNPM = '12.30.1';
+const CARGO_CYCLONEDX = '0.5.10';
+
+const pnpm = (target, hash) => ({
+  url: `https://registry.npmjs.org/@pnpm/exe.${target}/-/exe.${target}-${PNPM}.tgz`,
+  integrity: `sha512-${hash}`,
+  bin: 'package/pnpm',
+});
+const cargoCyclonedx = (triple, hash) => ({
+  url: `https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-${CARGO_CYCLONEDX}/cargo-cyclonedx-${triple}.tar.xz`,
+  integrity: `sha256-${hash}`,
+  bin: `cargo-cyclonedx-${triple}/cargo-cyclonedx`,
+});
+
+const npm = {
+  url: 'https://registry.npmjs.org/npm/-/npm-11.21.3.tgz',
+  integrity: 'sha512-5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg==',
+  bin: 'package/bin/npm-cli.js',
+};
+
+// Keyed by <platform>-<arch>, with -musl for a musl libc.
+const TOOLS = {
+  npm: { any: npm },
+  pnpm: {
+    'linux-x64': pnpm('linux-x64', 'WMPwIwsKex7d1yHcJt+cbaDV3cgqG26kVf3+0D4lk0UbjdPwi2OpTh2lj7XaeC9yLvcY4ymwwDaK6P+TLrP5aQ=='),
+    'linux-x64-musl': pnpm('linux-x64-musl', 'LscuMHK2bXLBdDZFRmuNz6oNxFXtbdCxRZ4A5r0gEkhAhRa289H0addQWcWS55QrRA/scZ4sa/iFFfxqLmjwjw=='),
+    'linux-arm64': pnpm('linux-arm64', '3SiAKy6D4+Fs7jy3xNIdL1bt1Ag9DD8K5FGBhEV5ouMZXJ8XBcBEdqZrdypwoU3r58m/nd9qy9pRkaMwnapeRg=='),
+    'linux-arm64-musl': pnpm('linux-arm64-musl', 'ekXoLYK9QA8SNjtjGbO88qP5o8foZOVIM/EvgaZZ2UwEKA83Ww9HWlJ4CP7fQgJnh77KoXD6T+z7xESlzmvbaQ=='),
+    'darwin-x64': pnpm('darwin-x64', 'Fo0assAvE6GwhIs1T5G85y66SEpJnZlSxKMvE1FhF7HZK8SI+jP17iZZ1iBSJerhrG3sRbmXAdxPADRWVfXDzg=='),
+    'darwin-arm64': pnpm('darwin-arm64', 'rnNTOxN6qZ+RfaJ6Dzz9DYBJ+RAL5vsnpOQMhUMZEreDoi1HRQrGKTQkPSFh9heSIOpsDEULIe0pejVuWx1kBA=='),
+  },
+  'cargo-cyclonedx': {
+    // The musl build is static, so it also runs on glibc systems older than the gnu build's.
+    'linux-x64': cargoCyclonedx('x86_64-unknown-linux-musl', 'Uovp3ZmuUiw+4U+4gf0Mv1F2fo8St0JI9DfmpmsaPBs='),
+    'linux-x64-musl': cargoCyclonedx('x86_64-unknown-linux-musl', 'Uovp3ZmuUiw+4U+4gf0Mv1F2fo8St0JI9DfmpmsaPBs='),
+    'linux-arm64': cargoCyclonedx('aarch64-unknown-linux-gnu', 'aTGyNJFPqb6GhvRr0c5xNYtL5tTNPOa3CCvsIxPlmo4='),
+    'darwin-x64': cargoCyclonedx('x86_64-apple-darwin', 'XxTFEjeW4ninplVoYWLvcVhCGDZlhUAnC938SB5RZBw='),
+    'darwin-arm64': cargoCyclonedx('aarch64-apple-darwin', 'TDnhNJTVHJ1/Y+KSPnr9tWSKeoBqntdoTb43htLi0do='),
+  },
+};
+
+function hostTarget() {
+  const musl = process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime;
+  return `${process.platform}-${process.arch}${musl ? '-musl' : ''}`;
+}
+
+// Download, check and unpack a tool under `dir`; returns the path of its program.
+async function fetchTool(name, dir, env, io) {
+  const target = hostTarget();
+  const tool = TOOLS[name].any ?? TOOLS[name][target];
+  if (!tool) {
+    throw new Error(`no pinned ${name} build for ${target}; generate the SBOM yourself and pass it as sbom-file`);
+  }
+  const { status, body } = await request(tool.url, {}, `artify-attest: download of ${name}`, io);
+  if (status !== 200) throw new Error(`download of ${name} answered ${status} (${tool.url})`);
+  const algorithm = tool.integrity.slice(0, tool.integrity.indexOf('-'));
+  const actual = `${algorithm}-${createHash(algorithm).update(body).digest('base64')}`;
+  if (actual !== tool.integrity) {
+    throw new Error(`${name} from ${tool.url} does not match its pinned hash (expected ${tool.integrity}, got ${actual})`);
+  }
+  const root = path.join(dir, name);
+  fs.mkdirSync(root, { recursive: true });
+  const archive = path.join(root, 'archive');
+  fs.writeFileSync(archive, body);
+  // Relative names: GNU tar reads `C:\...` as a remote host.
+  execFileSync('tar', ['-xf', 'archive'], { cwd: root, env, stdio: ['ignore', 'ignore', 'pipe'] });
+  return path.join(root, tool.bin);
+}
+
+module.exports = { fetchTool, TOOLS };
