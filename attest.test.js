@@ -58,7 +58,7 @@ const UI_LOCK = { lockfileVersion: 3, packages: { '': { name: '@acme/ui', versio
 async function planned(root, inputs, tool = {}) {
   const temp = sandbox();
   const generator = fakeTool(temp, tool);
-  const result = await plan({ ...INPUTS, ...inputs }, { temp, workspace: root, fetchTool: generator.fetchTool });
+  const result = await plan({ ...INPUTS, ...inputs }, { temp, workspace: root, fetchTool: generator.fetchTool, warn: tool.warn });
   return { ...result, seen: generator.seen, document: (i = 0) => JSON.parse(fs.readFileSync(result.subjects[i].documents[0].file, 'utf8')) };
 }
 
@@ -84,6 +84,17 @@ const CREDENTIALS = Object.fromEntries([
 function assertNoToken(seen) {
   assert.ok(!JSON.stringify(seen).includes(SECRET), `the generator saw the token: ${JSON.stringify(seen)}`);
 }
+
+const claim = (over = {}) => ({
+  vulnerability: { name: 'GHSA-1' }, status: 'not_affected',
+  justification: 'vulnerable_code_not_present', impact_statement: 'why',
+  products: [{ '@id': 'pkg:npm/%40acme/ui@1.2.0', subcomponents: [{ '@id': 'pkg:npm/ms@2.1.3' }] }], ...over,
+});
+const vexDoc = (statements = [claim()], over = {}) => ({
+  '@context': 'https://openvex.dev/ns/v0.2.0', '@id': 'https://x/vex', author: 'acme', timestamp: '2026-01-01T00:00:00Z', version: 1, statements, ...over,
+});
+const about = (id, part = 'pkg:npm/ms@2.1.3') => ({ '@id': id, subcomponents: [{ '@id': part }] });
+const VEX_ONLY = { sbom: 'false', vexFiles: 'vex' };
 
 // A store that answers each request with the next scripted response.
 function store(responses) {
@@ -230,6 +241,106 @@ const cases = {
     ];
     for (const [inputs, reason] of table) {
       await assert.rejects(planned(root, inputs), (err) => err instanceof ConfigError && reason.test(err.message));
+    }
+  },
+
+  async 'a release attaches only the VEX documents that name it, beside its SBOM'() {
+    const root = write(sandbox(), {
+      'package.json': UI, 'package-lock.json': UI_LOCK,
+      'vex/a.openvex.json': vexDoc(),
+      'vex/b.openvex.json': vexDoc([claim({ products: [about('pkg:npm/%40acme/ui@1.1.0'), about('pkg:npm/ui@1.2.0'), about('pkg:cargo/ui@1.2.0')] })]),
+      'vex/notes.json': 'not one of them',
+    });
+    const r = await planned(root, { vexFiles: 'vex' }, { bom: UI_BOM });
+    assert.deepEqual(r.problems, []);
+    assert.deepEqual(r.subjects[0].documents.map((d) => d.kind), ['SBOM', 'VEX vex/a.openvex.json']);
+    assert.equal(r.subjects[0].documents[1].file, path.join(root, 'vex/a.openvex.json'), 'not the file as it was written');
+
+    write(root, { 'empty/x': '' });
+    const none = await planned(root, { vexFiles: 'empty\n' }, { bom: UI_BOM });
+    assert.deepEqual([none.problems, none.subjects[0].documents.length], [[], 1]);
+  },
+
+  async 'a claim about an older version is not carried over: it warns while the component is still there'() {
+    const old = claim({ products: [about('pkg:npm/@acme/ui@1.1.0')] });
+    const warned = async (statements, bom = UI_BOM) => {
+      const root = write(sandbox(), { 'package.json': UI, 'package-lock.json': UI_LOCK, 'v.json': vexDoc(statements) });
+      const lines = [];
+      const r = await planned(root, { vexFiles: 'v.json' }, { bom, warn: (l) => lines.push(l) });
+      assert.deepEqual(r.problems, []);
+      return { lines, documents: r.subjects[0].documents.length };
+    };
+    const { lines, documents } = await warned([old]);
+    assert.equal(documents, 1);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /@acme\/ui@1\.2\.0 still contains .*GHSA-1 in pkg:npm\/ms@2\.1\.3.*holds for 1\.2\.0/);
+    assert.deepEqual((await warned([old, claim()])).lines, [], 'warned about a claim that was reviewed');
+    assert.equal((await warned([old, claim({ vulnerability: { name: 'GHSA-2' } })])).lines.length, 1, 'another claim hid it');
+    assert.deepEqual((await warned([claim({ products: [about('pkg:npm/@acme/ui@1.1.0', 'pkg:npm/ms@2.0.0')] })])).lines, [], 'the component is gone');
+    assert.deepEqual((await warned([claim({ products: [about('pkg:npm/@acme/other@1.1.0')] })])).lines, []);
+  },
+
+  async 'VEX alone goes to every version it names in this ecosystem, without a package in the checkout'() {
+    const root = write(sandbox(), {
+      'vex/a.openvex.json': vexDoc([
+        claim({ products: [about('pkg:npm/%40acme/ui@1.0.0'), about('pkg:npm/@acme/ui@1.1.0-rc.1%2Bb'), about('pkg:cargo/acme-one@0.1.0')] }),
+        claim({ vulnerability: { name: 'GHSA-2' }, products: [about('pkg:npm/%40acme/ui@1.0.0')] }),
+      ]),
+      'vex/b.openvex.json': vexDoc([claim({ products: [about('pkg:npm/@acme/ui@1.0.0')] })]),
+    });
+    const names = (r) => r.subjects.map((s) => [s.name, s.version, s.documents.length]);
+    const r = await planned(root, VEX_ONLY);
+    assert.deepEqual([names(r), r.problems], [[['@acme/ui', '1.0.0', 2], ['@acme/ui', '1.1.0-rc.1+b', 1]], []]);
+    const cargo = await planned(root, { ...VEX_ONLY, ecosystem: 'cargo' });
+    assert.deepEqual(names(cargo), [['acme-one', '0.1.0', 1]]);
+    assert.match((await planned(root, { ...VEX_ONLY, ecosystem: 'cargo', vexFiles: 'vex/b.openvex.json' })).problems[0], /names a version of an? cargo package/);
+    await assert.rejects(planned(root, { ...VEX_ONLY, ecosystem: 'cargo', packages: 'acme-one' }), /remove packages/);
+  },
+
+  async 'a crate is found in a VEX document under either spelling'() {
+    const cargo = fakeCargo(sandbox(), [ONE, TWO]);
+    write(cargo.ws, { 'v.json': vexDoc([claim({ products: [about('pkg:cargo/Acme-Two@0.2.0')] })]) });
+    const r = await withEnv(cargo.env, () => planned(cargo.ws, { ecosystem: 'cargo', packages: 'acme-one acme_two', vexFiles: 'v.json' }, cargo));
+    assert.deepEqual(r.subjects.map((s) => s.documents.length), [1, 2]);
+  },
+
+  async 'a VEX document the store would show wrongly is refused, and then none is attached'() {
+    const product = (p) => vexDoc([claim({ products: [p] })]);
+    const table = [
+      ['{', /not a JSON document/],
+      [vexDoc([claim()], { '@context': 'https://openvex.dev/ns' }), /not OpenVEX 0\.2\.0/],
+      [vexDoc([claim()], { author: '' }), /has no author/],
+      [vexDoc([]), /has no statements/],
+      [vexDoc([null]), /statement 1 has no vulnerability/],
+      [vexDoc([claim(), claim({ status: 'fine' })]), /statement 2 has an unknown status 'fine'/],
+      [vexDoc([claim({ justification: 'trust me' })]), /justification OpenVEX knows/],
+      [vexDoc([claim({ impact_statement: ' ' })]), /impact_statement/],
+      [vexDoc([claim({ status: 'under_investigation' })]), /still has the justification/],
+      [vexDoc([claim({ status: 'affected', justification: undefined, impact_statement: undefined })]), /action_statement/],
+      [vexDoc([claim({ products: [] })]), /names no product/],
+      [product({ '@id': 'pkg:npm/%40acme/ui@1.2.0' }), /cover everything/],
+      [product({ '@id': 'pkg:npm/%40acme/ui@1.2.0', subcomponents: [] }), /cover everything/],
+      [product('pkg:npm/%40acme/ui@1.2.0'), /product '@id'/],
+      [product(about('pkg:npm/%40acme/ui')), /product '@id'/],
+      [product(about('pkg:npm/%40acme/ui@1.2.0?x=y')), /product '@id'/],
+      [product(about('pkg:npm/%40acme/ui@1.2.0\n')), /product '@id'/],
+      [product(about('pkg:npm/%40acme/ui@1.2.0', 'pkg:npm/ms')), /subcomponent '@id'/],
+      [product(about('pkg:npm/%40acme/ui@1.2.0', 'pkg:npm/%zz@1')), /subcomponent '@id'/],
+    ];
+    for (const [bad, reason] of table) {
+      const root = write(sandbox(), { 'package.json': UI, 'package-lock.json': UI_LOCK, 'vex/a.openvex.json': vexDoc(), 'vex/b.openvex.json': bad });
+      const alone = await planned(root, VEX_ONLY);
+      assert.deepEqual(alone.subjects, []);
+      assert.match(alone.problems.join(), reason);
+      assert.match(alone.problems.join(), /vex\/b\.openvex\.json/);
+    }
+    const root = write(sandbox(), { 'package.json': UI, 'package-lock.json': UI_LOCK });
+    const r = await planned(root, { vexFiles: 'gone' }, { bom: UI_BOM });
+    assert.match(r.problems[0], /vex-files gone does not exist/);
+    assert.equal(r.subjects[0].documents.length, 1, 'the SBOM went too');
+    for (const status of ['affected', 'fixed', 'under_investigation']) {
+      write(root, { 'v.json': vexDoc([claim({ status, justification: undefined, impact_statement: undefined, action_statement: 'upgrade' })]) });
+      assert.deepEqual((await planned(root, { ...VEX_ONLY, vexFiles: 'v.json' })).problems, [], status);
     }
   },
 

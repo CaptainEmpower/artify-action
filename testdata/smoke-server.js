@@ -56,6 +56,7 @@ function attach(req, res, body) {
     status,
     token: req.headers.authorization === 'Bearer smoke-token',
     subject: doc.metadata?.component?.name ?? null,
+    statements: doc.statements?.length ?? 0,
     components: (doc.components ?? []).map((c) => c.purl).sort(),
   }));
   const refusals = {
