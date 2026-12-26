@@ -10,12 +10,15 @@ assert.ok(puts.every((p) => p.token), 'a request came without the exported token
 const names = (p) => p.components.map((c) => c.replace(/^pkg:\w+\//, '').replace(/@.*/, '')).join(' ');
 const ui = '/t/acme/attestations/npm/%40acme%2Fui/1.2.0';
 // No dev dependency (left-pad, fnv) is listed; the repeated attach is byte for byte the same, so a 200.
-assert.deepEqual(puts.map((p) => [p.status, p.url, p.subject, names(p)]), [
+// The VEX document goes to the crate it names and not to acme_two; alone, to the npm version it names.
+assert.deepEqual(puts.map((p) => [p.status, p.url, p.statements ? 'VEX' : p.subject, names(p)]), [
   [429, ui, '@acme/ui', 'ms'],
   [201, ui, '@acme/ui', 'ms'],
   [200, ui, '@acme/ui', 'ms'],
   [201, '/t/acme/attestations/cargo/acme-one/0.1.0', 'acme-one', 'acme_two itoa ryu'],
+  [201, '/t/acme/attestations/cargo/acme-one/0.1.0', 'VEX', ''],
   [201, '/t/acme/attestations/cargo/acme_two/0.2.0', 'acme_two', 'ryu'],
+  [201, ui, 'VEX', ''],
   [404, '/t/acme/attestations/npm/%40acme%2Funpublished/1.2.0', '@acme/unpublished', 'ms'],
   [422, ui, null, ''],
 ]);

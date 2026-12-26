@@ -1,7 +1,8 @@
 name: 'Artify Attest'
 description: >
-  Attach an SBOM, and optionally build provenance, to an npm package or crate
-  you just published to Artify. Use it after the publish step.
+  Attach an SBOM, and optionally build provenance and OpenVEX documents, to an
+  npm package or crate you just published to Artify. Use it after the publish
+  step, or with only VEX documents for versions already published.
 
 inputs:
   ecosystem:
@@ -37,6 +38,15 @@ inputs:
     default: ''
   provenance-bundle:
     description: 'Attach this Sigstore bundle, e.g. the `bundle-path` output of actions/attest-build-provenance. Empty attaches none.'
+    required: false
+    default: ''
+  vex-files:
+    description: >-
+      Attach these OpenVEX 0.2.0 documents: one file, or directory of
+      *.openvex.json files, per line, relative to the workspace. Beside an SBOM
+      or provenance, only the documents that name the version just published are
+      attached, and only to it. Alone (sbom: false, no provenance-bundle), each
+      goes to every published version it names. Empty attaches none.
     required: false
     default: ''
   on-failure:
@@ -78,6 +88,7 @@ runs:
         ATTEST_SBOM: ${{ inputs.sbom }}
         ATTEST_SBOM_FILE: ${{ inputs.sbom-file }}
         ATTEST_PROVENANCE_BUNDLE: ${{ inputs.provenance-bundle }}
+        ATTEST_VEX_FILES: ${{ inputs.vex-files }}
         ATTEST_ON_FAILURE: ${{ inputs.on-failure }}
       with:
         script: |

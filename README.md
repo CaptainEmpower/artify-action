@@ -275,6 +275,7 @@ one step per package in a monorepo.
 | `sbom` | `true` | `false` attaches no SBOM |
 | `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
 | `provenance-bundle` | — | Attach a Sigstore bundle (see below) |
+| `vex-files` | — | Attach OpenVEX documents: one file or directory per line (see below) |
 | `on-failure` | `warn` | `fail` fails the step when something is not attached |
 | `attestations-url` | `https://attestations.artify.monster` | The store |
 
@@ -346,6 +347,52 @@ For several crates, attest them in one call (`subject-path: target/package/*.cra
 the one bundle names them all, and the step attaches it to each crate in
 `packages`.
 
+### VEX: say why a finding does not apply (opt-in)
+
+An [OpenVEX](https://github.com/openvex/spec) 0.2.0 document says whether a
+vulnerability in a dependency affects your package, and why. Artify shows it
+beside the finding. It hides nothing: the finding still counts and is still emailed.
+
+Keep the documents in the repository, reviewed like code. Most advisories appear
+after a release, so attach them when they change. Used alone, the step sends each
+document to every published version it names in that `ecosystem`, and needs no
+package in the checkout. Use one step per ecosystem:
+
+```yaml
+on:
+  push:
+    branches: [main]
+    paths: ['.github/vex/**']
+# ...
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: cargo
+      tenant: acme
+      sbom: 'false'
+      vex-files: .github/vex     # every *.openvex.json in it
+      on-failure: fail
+```
+
+You can also set `vex-files` on the step after publishing, beside its SBOM or
+provenance. It then attaches only the documents that name the version just
+published, and only to that version. With `sbom: 'false'` and no
+`provenance-bundle` it works as above, whatever is in the checkout.
+
+- **It never writes a statement**, and never carries one over to a new version.
+  When it generates or is given an SBOM, it warns if the new version still
+  contains a component that a document calls harmless for another version.
+- **Every document is checked before any is sent.** Each product is
+  `pkg:npm/<name>@<version>` or `pkg:cargo/<name>@<version>`, and names the
+  affected component, with its exact version, in `subcomponents`. Without that, a
+  statement would cover everything the package contains. `not_affected` needs one
+  of OpenVEX's justifications and an `impact_statement`; `affected` needs an
+  `action_statement`.
+- **To correct a document**, edit it and raise its `version` and `timestamp`.
+  Artify cannot remove one. If a claim proves false, do not delete it: change its
+  status to `affected` or `under_investigation`, without the justification and
+  `impact_statement`, and attach it again.
+- The documents are attached **unsigned**, so Artify names no verified signer.
+
 ## Output
 
 - `token`: the credential (the opaque token in exchange mode, else the OIDC JWT),
@@ -395,7 +442,7 @@ just test   # or: bash test.sh
 every ecosystem, layout and token input, and runs `exchange.test.js`, which drives
 `exchange.js` (the exchange and its retry) against a scripted registry with no
 network and no real waiting. It also runs `attest.test.js`, which tests the attest
-action with stand-in generators and a scripted store. CI's `smoke` and
+action, VEX documents included, with stand-in generators and a scripted store. CI's `smoke` and
 `attest-smoke` jobs run the two actions themselves (`uses: ./`, `uses: ./attest`)
 against `testdata/smoke-server.js`, a local stub that refuses once with a `429`;
 `attest-smoke` uses the real, pinned generators.
