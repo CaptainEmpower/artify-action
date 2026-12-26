@@ -219,6 +219,133 @@ is minted; client inputs such as `cargo-registry-name` are checked by
 used nor checked. `test.sh` checks what each one writes for every ecosystem, layout
 and token input (`just test`, and CI on every push and pull request).
 
+## Attach an SBOM after publishing
+
+Artify scans stored SBOMs for known vulnerabilities and notifies the package's
+owners in the console. `artify-action/attest` generates one and attaches it to
+the version you just published. It is one more step, **after** the publish step,
+because the store looks the version up in the registry:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+
+steps:
+  - uses: actions/checkout@v4
+  - uses: CaptainEmpower/artify-action@<commit-sha>
+    with:
+      ecosystem: npm
+      registry-url: https://npm.artify.monster/t/acme
+      scope: '@acme'
+      token-mode: exchange
+  - run: npm publish
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: npm
+      tenant: acme            # the same one as in registry-url
+```
+
+It uses the `ARTIFY_TOKEN` the first step exports. If that step has
+`export: false` or `token-only`, pass its output:
+`token: ${{ steps.<id>.outputs.token }}`. The token needs `packages:write` and
+must still be valid after the publish; raise `ttl-seconds` if publishing is slow.
+
+For a cargo workspace, name the crates you published. One step covers them all:
+
+```yaml
+  - run: cargo publish --registry artify -p acme-core -p acme-cli
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: cargo
+      tenant: acme
+      packages: acme-core acme-cli
+```
+
+For npm, one step covers one package: point `working-directory` at it, and use
+one step per package in a monorepo.
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `ecosystem` | required | `npm` or `cargo`. The store serves no other registry ecosystem yet, so any other fails the step |
+| `tenant` | required | The `<tenant>` of your registry URL, `/t/<tenant>` |
+| `token` | `ARTIFY_TOKEN` | Credential with `packages:write` |
+| `working-directory` | `.` | Directory of the published `package.json` or `Cargo.toml` |
+| `packages` | the crate in `working-directory`, or the only publishable one | cargo only: published crates, separated by spaces, commas or newlines |
+| `sbom` | `true` | `false` attaches no SBOM |
+| `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
+| `provenance-bundle` | — | Attach a Sigstore bundle (see below) |
+| `on-failure` | `warn` | `fail` fails the step when something is not attached |
+| `attestations-url` | `https://attestations.artify.monster` | The store |
+
+Output `attached` is `true` when everything asked for is attached.
+
+**When it fails.** The package is already published and cannot be published
+again, so by default a failed SBOM or attach is a warning and the job stays
+green. Set `on-failure: fail` to fail the job. Mistakes in the inputs, such as an
+unsupported ecosystem or a missing token, always fail it. Rate limits (429),
+server errors (5xx) and dropped connections are retried, up to four attempts, with
+the token exchange's delays. A document counts as attached only when the store
+confirms that it is indexed, because an unindexed SBOM is not scanned. The same
+commit gives the same SBOM, so running the step again adds nothing.
+
+**What is in the SBOM.** CycloneDX JSON, production dependencies only:
+
+| Lockfile | Generator | Notes |
+| --- | --- | --- |
+| `package-lock.json`, `npm-shrinkwrap.json` | npm's own `npm sbom` | |
+| `pnpm-lock.yaml` | pnpm's own `pnpm sbom` | includes the workspace packages yours depends on |
+| `Cargo.lock` | `cargo-cyclonedx` | dependencies for every platform. Build dependencies are listed with scope `excluded`. Default features. Linux and macOS runners |
+
+For yarn, bun, Windows runners with pnpm or cargo, or a package built in a
+directory the lockfile does not know (`dist/`), pass `sbom-file`.
+
+**What the generator can see.** The generators are pinned to a version and a hash
+in [`attest/tools.js`](attest/tools.js) and run no install scripts. They get an
+allow-listed environment without the token, an empty `HOME`, and for cargo a
+`CARGO_HOME` without `credentials.toml`. `cargo fetch` runs before that with the
+job's own environment, to download private dependencies. This keeps the token
+from being handed over; it is not a sandbox, and a generator runs as the same user.
+
+### Build provenance (opt-in)
+
+Sign the published bytes with `actions/attest-build-provenance` and pass the
+bundle. It is off by default for two reasons:
+
+- GitHub offers artifact attestations in private and internal repositories only
+  on GitHub Enterprise Cloud. Public repositories have them on every current plan.
+- In a public repository the signature goes to a public, permanent
+  transparency log, with the repository's and workflow's identity.
+
+The job also needs `attestations: write`. Attest **the exact file that was
+uploaded**, or the store answers `422 subject_mismatch`:
+
+- **npm / pnpm:** the tarball. Pack it first, then publish that file, not the
+  directory: publishing the directory packs again and can give other bytes.
+- **cargo:** `target/package/<name>-<version>.crate`, which `cargo publish`
+  leaves behind. Attest it after publishing; do not package a second copy.
+
+```yaml
+  - id: pack
+    run: echo "tarball=$(npm pack --json --pack-destination "$RUNNER_TEMP" | jq -r '.[0].filename')" >> "$GITHUB_OUTPUT"
+  - run: npm publish "$RUNNER_TEMP/$TARBALL"
+    env:
+      TARBALL: ${{ steps.pack.outputs.tarball }}
+  - id: provenance
+    uses: actions/attest-build-provenance@<commit-sha>
+    with:
+      subject-path: ${{ runner.temp }}/${{ steps.pack.outputs.tarball }}
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: npm
+      tenant: acme
+      provenance-bundle: ${{ steps.provenance.outputs.bundle-path }}
+```
+
+For several crates, attest them in one call (`subject-path: target/package/*.crate`):
+the one bundle names them all, and the step attaches it to each crate in
+`packages`.
+
 ## Output
 
 - `token`: the credential (the opaque token in exchange mode, else the OIDC JWT),
@@ -267,6 +394,8 @@ just test   # or: bash test.sh
 `request.sh` builds and the files and environment `configure.sh` writes, for
 every ecosystem, layout and token input, and runs `exchange.test.js`, which drives
 `exchange.js` (the exchange and its retry) against a scripted registry with no
-network and no real waiting. CI's `smoke` job also runs the action itself
-(`uses: ./`) against `testdata/smoke-server.js`, a local stub that refuses once
-with a `429`.
+network and no real waiting. It also runs `attest.test.js`, which tests the attest
+action with stand-in generators and a scripted store. CI's `smoke` and
+`attest-smoke` jobs run the two actions themselves (`uses: ./`, `uses: ./attest`)
+against `testdata/smoke-server.js`, a local stub that refuses once with a `429`;
+`attest-smoke` uses the real, pinned generators.

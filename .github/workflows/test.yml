@@ -2,7 +2,7 @@ name: test
 
 # Runs test.sh (the exchange body request.sh builds, exchange.js and its retry,
 # and the client configuration configure.sh writes, for every ecosystem, layout
-# and token input), and the smoke job: the action end to end against a stub.
+# and token input), and the smoke jobs: both actions end to end against a stub.
 
 on:
   push:
@@ -82,3 +82,102 @@ jobs:
           [ "$(wc -l < "$RUNNER_TEMP/smoke.log")" -eq 2 ] || { echo "::error::expected exactly two requests"; exit 1; }
           ! grep -v 'bearer=true json=true POST /-/oidc/token$' "$RUNNER_TEMP/smoke.log" \
             || { echo "::error::a request lacked the Bearer JWT or a JSON body"; exit 1; }
+
+  # The attest action as a consumer runs it, after the root action has exported
+  # its token: the real, pinned generators against a stub store that refuses
+  # once with a 429. Nothing is published and nothing leaves the runner but the
+  # generators' downloads.
+  attest-smoke:
+    name: attest smoke (uses ./attest, real generators, stub store)
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    runs-on: ${{ vars.CI_RUNNER_DEFAULT || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STORE: http://127.0.0.1:18472
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Start the stub registry
+        run: |
+          node testdata/smoke-server.js 18472 "$RUNNER_TEMP/attest.log" &
+          for _ in $(seq 50); do
+            if node -e "require('net').connect(18472,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"; then exit 0; fi
+            sleep 0.1
+          done
+          echo "::error::the stub never listened"; exit 1
+      - uses: ./
+        with:
+          ecosystem: generic
+          registry-url: https://generic.example.invalid
+          token-mode: exchange
+          exchange-url: http://127.0.0.1:18472/-/oidc/token
+      - id: npm
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          working-directory: testdata/attest/npm
+          attestations-url: ${{ env.STORE }}
+          on-failure: fail
+      - id: again
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          working-directory: testdata/attest/npm
+          attestations-url: ${{ env.STORE }}
+          on-failure: fail
+      - id: cargo
+        uses: ./attest
+        with:
+          ecosystem: cargo
+          tenant: acme
+          working-directory: testdata/attest/cargo
+          packages: acme-one acme_two
+          attestations-url: ${{ env.STORE }}
+          on-failure: fail
+      - id: missing
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          working-directory: testdata/attest/unpublished
+          attestations-url: ${{ env.STORE }}
+      - id: mismatch
+        continue-on-error: true
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          working-directory: testdata/attest/npm
+          sbom: 'false'
+          provenance-bundle: testdata/attest/wrong-bundle.json
+          attestations-url: ${{ env.STORE }}
+          on-failure: fail
+      - id: unsupported
+        continue-on-error: true
+        uses: ./attest
+        with:
+          ecosystem: pypi
+          tenant: acme
+          attestations-url: ${{ env.STORE }}
+      - name: Each document arrived once, about the right package, with the exported token
+        env:
+          RESULTS: >-
+            npm=${{ steps.npm.outputs.attached }} again=${{ steps.again.outputs.attached }}
+            cargo=${{ steps.cargo.outputs.attached }} missing=${{ steps.missing.outcome }}/${{ steps.missing.outputs.attached }}
+            mismatch=${{ steps.mismatch.outcome }} unsupported=${{ steps.unsupported.outcome }}
+        run: |
+          cat "$RUNNER_TEMP/attest.log"
+          want='npm=true again=true cargo=true missing=success/false mismatch=failure unsupported=failure'
+          [ "$RESULTS" = "$want" ] || { echo "::error::got '$RESULTS', expected '$want'"; exit 1; }
+          node testdata/check-attest-log.js "$RUNNER_TEMP/attest.log"
+          [ -z "$(git status --porcelain)" ] || { git status --porcelain; echo "::error::the action left files in the checkout"; exit 1; }

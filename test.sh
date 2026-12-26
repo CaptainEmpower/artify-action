@@ -399,6 +399,11 @@ t_exchange_retries_rate_limits_and_nothing_else() {
   node "$here/exchange.test.js" >"$sandbox/exchange.out" 2>&1 || { cat "$sandbox/exchange.out" >&2; return 1; }
 }
 
+# The attest action (attest/): its cases live in attest.test.js.
+t_attest_plans_generates_and_attaches() {
+  local out; out="$(node "$here/attest.test.js" 2>&1)" || { echo "$out" >&2; return 1; }
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do check "${t#t_}" "$t"; done
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
