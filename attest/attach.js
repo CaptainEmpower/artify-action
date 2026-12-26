@@ -37,6 +37,16 @@ const HINTS = {
   422: 'A signed document must name the published bytes: attest the exact file that was published.',
 };
 
+// Whether a 200 or 201 is the store's own answer for a stored, indexed
+// attestation, and not, say, a proxy's page. An unindexed SBOM is not scanned.
+function isIndexed(body) {
+  try {
+    return JSON.parse(body.toString('utf8'))?.indexed === true;
+  } catch {
+    return false;
+  }
+}
+
 async function attach({ url, token, body }, io) {
   const { status, body: answer, attempts } = await request(url, {
     method: 'PUT',
@@ -45,7 +55,12 @@ async function attach({ url, token, body }, io) {
     // Never carry the token to wherever a redirect points.
     redirect: 'manual',
   }, 'artify-attest: attach', io);
-  if (status === 200 || status === 201) return status === 201 ? 'attached' : 'already attached';
+  if (status === 200 || status === 201) {
+    if (!isIndexed(answer)) {
+      throw new Error(`the store answered ${status} but did not confirm the document is indexed: ${serverMessage(answer)}`);
+    }
+    return status === 201 ? 'attached' : 'already attached';
+  }
   const tries = attempts > 1 ? ` after ${attempts} attempts` : '';
   throw new Error([`the store answered ${status}${tries}: ${serverMessage(answer)}`, HINTS[status]].filter(Boolean).join('. '));
 }

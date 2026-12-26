@@ -86,7 +86,7 @@ async function exchange({ url, jwt, body, fetch, sleep, random = Math.random, lo
   }
 }
 
-// Shared with attest/attach.js, which names its own request in `label`.
+// Shared with attest/request.js, which names its own request in `label`.
 async function wait(delay, what, attempt, { sleep, random, log, label = 'artify-setup: token exchange' }) {
   const ms = delay + Math.floor(random() * Math.max(JITTER_MS, delay * JITTER_SHARE));
   log(`${label} ${what}; retrying in ${Math.round(ms / 1000)}s ` +
@@ -119,4 +119,4 @@ async function run({ core }) {
   core.info(`artify-setup: exchanged OIDC token for an opaque token (scopes ${scopes}; expires ${data.expires_at || 'n/a'})`);
 }
 
-module.exports = { run, exchange, delayFor, wait, RETRYABLE, MAX_ATTEMPTS, MAX_DELAY_MS, DEFAULT_DELAY_MS, JITTER_MS };
+module.exports = { run, exchange, delayFor, wait, MAX_ATTEMPTS, MAX_DELAY_MS, DEFAULT_DELAY_MS, JITTER_MS };

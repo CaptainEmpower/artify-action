@@ -9,7 +9,7 @@
 // PUT /t/<tenant>/attestations/<ecosystem>/<package>/<version>: the attestation
 // store. The first PUT is refused with a 429. After that a package whose name
 // ends in `unpublished` is a 404, a document with a `mismatch` field is a 422,
-// and the rest are stored: 201, or 200 for bytes already
+// and the rest are stored and indexed: 201, or 200 for bytes already
 // held. It logs one JSON object per request.
 'use strict';
 const http = require('node:http');
@@ -63,7 +63,7 @@ function attach(req, res, body) {
     422: { error: 'subject_mismatch', message: 'does not match the resolved subject digest' },
     429: { success: false, error: { code: 'RATE_LIMIT_EXCEEDED', retryAfter: 1 } },
   };
-  answer(res, status, refusals[status] ?? {}, status === 429 ? { 'retry-after': '1' } : {});
+  answer(res, status, refusals[status] ?? { indexed: true }, status === 429 ? { 'retry-after': '1' } : {});
 }
 
 http.createServer((req, res) => {

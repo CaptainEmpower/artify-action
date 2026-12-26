@@ -93,7 +93,8 @@ function store(responses) {
     calls.push({ url, init });
     const r = responses[Math.min(calls.length, responses.length) - 1];
     if (r instanceof Error) throw r;
-    return new Response(JSON.stringify(r.body ?? {}), { status: r.status, headers: r.headers });
+    const body = r.body ?? (r.status < 300 ? { indexed: true } : {});
+    return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status: r.status, headers: r.headers });
   };
   return { calls, slept, io: { fetch, sleep: async (ms) => { slept.push(ms); }, random: () => 0 } };
 }
@@ -315,10 +316,32 @@ const cases = {
     const silent = store([new Error('reset')]);
     assert.match((await attachAll(onePlan(), TARGET, silent.io)).problems[0], /no answer after 4 attempt/);
 
-    for (const status of [302, 400, 401, 403, 404, 409, 413, 415, 422, 500]) {
+    for (const status of [302, 400, 401, 403, 404, 409, 413, 415, 422]) {
       const once = store([{ status }]);
       assert.equal((await attachAll(onePlan(), TARGET, once.io)).problems.length, 1);
       assert.equal(once.calls.length, 1, `retried a ${status}`);
+    }
+  },
+
+  async 'any server error is retried, and a lasting one is a problem'() {
+    for (const status of [500, 502, 504, 520, 522, 524]) {
+      const s = store([{ status }, { status: 201 }]);
+      const { done, problems } = await attachAll(onePlan(), TARGET, s.io);
+      assert.deepEqual([done, problems, s.calls.length], [['SBOM of @acme/ui@1.2.0 attached'], [], 2], `${status}`);
+    }
+    const lasting = store([{ status: 500 }]);
+    const { done, problems } = await attachAll(onePlan(), TARGET, lasting.io);
+    assert.deepEqual([done, lasting.calls.length], [[], 4]);
+    assert.match(problems[0], /the store answered 500 after 4 attempts/);
+  },
+
+  async 'a 200 or 201 counts only when the store says the document is indexed'() {
+    for (const status of [200, 201]) {
+      for (const body of ['<html>sign in</html>', 'null', {}, { indexed: false }, { indexed: 'true' }]) {
+        const { done, problems } = await attachAll(onePlan(), TARGET, store([{ status, body }]).io);
+        assert.deepEqual(done, [], `${status} ${JSON.stringify(body)}`);
+        assert.match(problems[0], /did not confirm the document is indexed/);
+      }
     }
   },
 

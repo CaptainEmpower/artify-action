@@ -284,7 +284,9 @@ Output `attached` is `true` when everything asked for is attached.
 again, so by default a failed SBOM or attach is a warning and the job stays
 green. Set `on-failure: fail` to fail the job. Mistakes in the inputs, such as an
 unsupported ecosystem or a missing token, always fail it. Rate limits (429),
-502–504 and dropped connections are retried as in the token exchange. The same
+server errors (5xx) and dropped connections are retried, up to four attempts, with
+the token exchange's delays. A document counts as attached only when the store
+confirms that it is indexed, because an unindexed SBOM is not scanned. The same
 commit gives the same SBOM, so running the step again adds nothing.
 
 **What is in the SBOM.** CycloneDX JSON, production dependencies only:
