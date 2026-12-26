@@ -273,7 +273,10 @@ const cases = {
     write(root, { 'c.json': vexDoc([claim({ products: [about('pkg:cargo/ui@1.2.0'), about('pkg:cargo/ui@1.1.0')] })]) });
     const warnings = [];
     const crate = await planned(root, { vexFiles: 'c.json', sbomFile: 'own.json' }, { warn: (l) => warnings.push(l) });
-    assert.deepEqual([crate.subjects[0].documents.length, warnings], [1, []]);
+    assert.equal(crate.subjects[0].documents.length, 1);
+    write(root, { 'c.json': vexDoc([claim({ products: [about('pkg:cargo/ui@1.1.0')] })]) });
+    await planned(root, { vexFiles: 'c.json', sbomFile: 'own.json' }, { warn: (l) => warnings.push(l) });
+    assert.deepEqual(warnings, []);
     write(root, { 'package.json': UI });
 
     write(root, { 'empty/x': '' });
