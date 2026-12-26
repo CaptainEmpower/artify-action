@@ -387,6 +387,10 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
     await attempt('no VEX', () => {
       const documents = vex.readDocuments(vexFiles, realWorkspace);
       if (vexOnly) {
+        log('artify-attest: only VEX to attach, so each document goes to every published version it names');
+        for (const d of documents) {
+          if (!vex.names(d, ecosystem)) log(`artify-attest: ${d.label} names no ${ecosystem} package; skipped`);
+        }
         subjects.push(...vex.namedSubjects(documents, ecosystem));
         if (subjects.length === 0) throw new Error(`no document in vex-files names a version of an ${ecosystem} package`);
         return;

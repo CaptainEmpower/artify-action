@@ -355,7 +355,8 @@ beside the finding. It hides nothing: the finding still counts and is still emai
 
 Keep the documents in the repository, reviewed like code. Most advisories appear
 after a release, so attach them when they change. Used alone, the step sends each
-document to every published version it names, and needs no package in the checkout:
+document to every published version it names in that `ecosystem`, and needs no
+package in the checkout. Use one step per ecosystem:
 
 ```yaml
 on:
@@ -372,15 +373,17 @@ on:
       on-failure: fail
 ```
 
-You can also set `vex-files` on the step after publishing. It then attaches only
-the documents that name the version just published, and only to that version.
+You can also set `vex-files` on the step after publishing, beside its SBOM or
+provenance. It then attaches only the documents that name the version just
+published, and only to that version. With `sbom: 'false'` and no
+`provenance-bundle` it works as above, whatever is in the checkout.
 
 - **It never writes a statement**, and never carries one over to a new version.
   When it generates or is given an SBOM, it warns if the new version still
   contains a component that a document calls harmless for another version.
 - **Every document is checked before any is sent.** Each product is
   `pkg:npm/<name>@<version>` or `pkg:cargo/<name>@<version>`, and names the
-  affected component, with its version, in `subcomponents`. Without that, a
+  affected component, with its exact version, in `subcomponents`. Without that, a
   statement would cover everything the package contains. `not_affected` needs one
   of OpenVEX's justifications and an `impact_statement`; `affected` needs an
   `action_statement`.

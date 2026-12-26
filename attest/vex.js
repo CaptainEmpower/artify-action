@@ -20,18 +20,35 @@ const STATUSES = new Set(['not_affected', 'affected', 'fixed', 'under_investigat
 
 const VERSION = String.raw`\d+\.\d+\.\d+(?:(?:[-+]|%2[Bb])(?:[0-9A-Za-z.+-]|%2[Bb])+)?`;
 // No qualifier and no subpath: the store would match neither to the version.
+// The npm name rule is the store's own.
 const PRODUCTS = {
-  npm: new RegExp(String.raw`^pkg:npm/((?:(?:@|%40)[^\s/@?#%]+/)?[^\s/@?#%]+)@(${VERSION})$`),
+  npm: new RegExp(String.raw`^pkg:npm/((?:(?:@|%40)[a-z0-9._~!*'()-]+/[a-z0-9_-]|[a-z0-9])[a-z0-9._-]*)@(${VERSION})$`),
   cargo: new RegExp(String.raw`^pkg:cargo/([A-Za-z][A-Za-z0-9_-]*)@(${VERSION})$`),
 };
-const COMPONENT = /^pkg:[a-z][a-z0-9.+-]*\/(?:@|%40)?[^\s@?#]+@[^\s@?#]+(?:\?[^\s#]+)?$/;
+// The store compares versions exactly, so a range or a tag would match nothing.
+// npm components may have old names with capitals; other types have their own rules.
+const COMPONENTS = [
+  new RegExp(String.raw`^pkg:npm/(?:(?:@|%40)[^\s/@?#%]+/)?[^\s/@?#%]+@${VERSION}$`),
+  PRODUCTS.cargo,
+  /^pkg:(?!npm\/|cargo\/)[a-z][a-z0-9.+-]*\/[^\s@?#]+@[^\s@?#/]+(?:\?[^\s#]+)?$/,
+];
+const VULNERABILITY = /^[A-Za-z0-9][\w.:-]*$/;
 
 const text = (v) => typeof v === 'string' && v.trim() !== '';
-const bare = (purl) => decodeURIComponent(purl.replace(/[?#].*$/, ''));
-const isComponent = (purl) => {
-  if (typeof purl !== 'string' || !COMPONENT.test(purl)) return false;
-  try { return Boolean(bare(purl)); } catch { return false; } // a malformed escape
-};
+// What a purl names, for comparing: no qualifiers, and a crate's name as cargo
+// reads it. Null when it is not one.
+function purlKey(purl) {
+  try {
+    const key = decodeURIComponent(purl.replace(/[?#].*$/, ''));
+    return key.startsWith('pkg:cargo/') ? key.replace(/^[^@]*/, crateKey) : key;
+  } catch {
+    return null; // a malformed escape
+  }
+}
+const crateKey = (name) => name.toLowerCase().replaceAll('_', '-');
+const isComponent = (purl) => typeof purl === 'string' && COMPONENTS.some((c) => c.test(purl)) && purlKey(purl) !== null;
+// The store reads `identifiers.purl` as another name of the same thing.
+const otherName = (p) => (p.identifiers?.purl ?? p['@id']) !== p['@id'];
 const list = (v) => Array.isArray(v) && v.length > 0;
 
 function productOf(purl) {
@@ -45,6 +62,7 @@ function productOf(purl) {
 // Why this statement may not be attached, or null.
 function fault(s) {
   if (!text(s?.vulnerability?.name)) return 'has no vulnerability.name';
+  if (!VULNERABILITY.test(s.vulnerability.name)) return `has a vulnerability.name that is not an id such as CVE-2026-1234 (got '${s.vulnerability.name}')`;
   if (!STATUSES.has(s.status)) return `has an unknown status '${s.status}'`;
   if (s.status === 'not_affected') {
     if (!JUSTIFICATIONS.has(s.justification)) return `is not_affected without a justification OpenVEX knows (got '${s.justification}')`;
@@ -56,9 +74,11 @@ function fault(s) {
   if (!list(s.products)) return 'names no product';
   for (const p of s.products) {
     if (!productOf(p?.['@id'])) return `has a product '@id' that is not pkg:npm/<name>@<version> or pkg:cargo/<name>@<version> (got '${p?.['@id']}')`;
+    if (otherName(p)) return `gives ${p['@id']} another name in identifiers.purl; the store would read both`;
     if (!list(p.subcomponents)) return `names no subcomponent of ${p['@id']}, so it would cover everything the package contains`;
     for (const c of p.subcomponents) {
-      if (!isComponent(c?.['@id'])) return `has a subcomponent '@id' that is not a purl with a version (got '${c?.['@id']}')`;
+      if (!isComponent(c?.['@id'])) return `has a subcomponent '@id' that is not a purl with an exact version (got '${c?.['@id']}')`;
+      if (otherName(c)) return `gives ${c['@id']} another name in identifiers.purl; the store would read both`;
     }
   }
   return null;
@@ -100,10 +120,12 @@ function readDocuments(input, workspace) {
 
 // Cargo reads `_` as `-` and ignores case, and so does the store.
 const sameName = (ecosystem) => (a, b) => {
-  const key = (n) => (ecosystem === 'cargo' ? n.toLowerCase().replaceAll('_', '-') : n);
+  const key = (n) => (ecosystem === 'cargo' ? crateKey(n) : n);
   return key(a) === key(b);
 };
 const planned = ({ file, label }) => ({ kind: `VEX ${label}`, file });
+
+const names = (document, ecosystem) => document.claims.some(({ product }) => product.ecosystem === ecosystem);
 
 // Every version of `ecosystem` the documents name, each with the documents that name it.
 function namedSubjects(documents, ecosystem) {
@@ -128,17 +150,30 @@ function documentsFor(documents, ecosystem, { name, version }) {
     .map(planned);
 }
 
+// Every purl in an SBOM, whatever its format and however deep: CycloneDX nests
+// components, and SPDX 2.3 and 3.0 each keep purls elsewhere.
+function purlsIn(bom) {
+  const found = new Set();
+  const left = [bom];
+  while (left.length > 0) {
+    const value = left.pop();
+    if (typeof value === 'string' && value.startsWith('pkg:')) found.add(purlKey(value));
+    else if (value && typeof value === 'object') for (const v of Object.values(value)) left.push(v);
+  }
+  return found;
+}
+
 // "Not affected" claims about other versions of this package whose component
 // this version still contains, and that no document makes about this version:
 // someone has to look again. Returns ["<vulnerability> in <component>"].
 function unreviewed(documents, ecosystem, { name, version }, bom) {
   const same = sameName(ecosystem);
-  const contained = new Set((bom?.components ?? []).filter((c) => isComponent(c?.purl)).map((c) => bare(c.purl)));
+  const contained = purlsIn(bom);
   const [current, others] = [new Set(), new Set()];
   for (const { product, vulnerability, status, components } of documents.flatMap((d) => d.claims)) {
     if (product.ecosystem !== ecosystem || !same(product.name, name)) continue;
-    for (const component of components.map(bare)) {
-      const claim = `${vulnerability} in ${component}`;
+    for (const component of components.map(purlKey)) {
+      const claim = `${vulnerability.toUpperCase()} in ${component}`;
       if (product.version === version) current.add(claim);
       else if (status === 'not_affected' && contained.has(component)) others.add(claim);
     }
@@ -146,4 +181,4 @@ function unreviewed(documents, ecosystem, { name, version }, bom) {
   return [...others].filter((claim) => !current.has(claim));
 }
 
-module.exports = { readDocuments, namedSubjects, documentsFor, unreviewed };
+module.exports = { readDocuments, names, namedSubjects, documentsFor, unreviewed };
