@@ -221,10 +221,13 @@ and token input (`just test`, and CI on every push and pull request).
 
 ## Attach an SBOM after publishing
 
-Artify scans stored SBOMs for known vulnerabilities and notifies the package's
-owners in the console. `artify-action/attest` generates one and attaches it to
-the version you just published. It is one more step, **after** the publish step,
-because the store looks the version up in the registry:
+`artify-action/attest` generates an SBOM and attaches it to the version you just
+published. It is one more step, **after** the publish step, because the store
+looks the version up in the registry.
+
+Artify can scan stored SBOMs for known vulnerabilities and notify your
+organization's owners and admins. That is off until one of them turns it on in the
+console, under **Settings → Vulnerability scanning**. The SBOM is stored either way.
 
 ```yaml
 permissions:
@@ -250,6 +253,10 @@ It uses the `ARTIFY_TOKEN` the first step exports. If that step has
 `export: false` or `token-only`, pass its output:
 `token: ${{ steps.<id>.outputs.token }}`. The token needs `packages:write` and
 must still be valid after the publish; raise `ttl-seconds` if publishing is slow.
+
+In a pnpm workspace, publish with `pnpm publish --no-git-checks` instead of
+`npm publish`: npm uploads `workspace:` dependency ranges as they are, and nobody
+can install the result.
 
 For a cargo workspace, name the crates you published. One step covers them all:
 
@@ -323,19 +330,25 @@ uploaded**, or the store answers `422 subject_mismatch`:
 
 - **npm / pnpm:** the tarball. Pack it first, then publish that file, not the
   directory: publishing the directory packs again and can give other bytes.
-- **cargo:** `target/package/<name>-<version>.crate`, which `cargo publish`
-  leaves behind. Attest it after publishing; do not package a second copy.
+- **cargo:** the `.crate` files that `cargo publish` leaves under `target/package`.
+  Attest them after publishing; do not package a second copy.
+
+For npm:
 
 ```yaml
   - id: pack
-    run: echo "tarball=$(npm pack --json --pack-destination "$RUNNER_TEMP" | jq -r '.[0].filename')" >> "$GITHUB_OUTPUT"
-  - run: npm publish "$RUNNER_TEMP/$TARBALL"
+    run: |
+      mkdir "$RUNNER_TEMP/pack"
+      npm pack --pack-destination "$RUNNER_TEMP/pack"
+      tarball=$(ls "$RUNNER_TEMP"/pack/*.tgz)
+      echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+  - run: npm publish "$TARBALL"
     env:
       TARBALL: ${{ steps.pack.outputs.tarball }}
   - id: provenance
     uses: actions/attest-build-provenance@<commit-sha>
     with:
-      subject-path: ${{ runner.temp }}/${{ steps.pack.outputs.tarball }}
+      subject-path: ${{ steps.pack.outputs.tarball }}
   - uses: CaptainEmpower/artify-action/attest@<commit-sha>
     with:
       ecosystem: npm
@@ -343,9 +356,32 @@ uploaded**, or the store answers `422 subject_mismatch`:
       provenance-bundle: ${{ steps.provenance.outputs.bundle-path }}
 ```
 
-For several crates, attest them in one call (`subject-path: target/package/*.crate`):
-the one bundle names them all, and the step attaches it to each crate in
-`packages`.
+In a pnpm workspace, use `pnpm pack` and `pnpm publish --no-git-checks` there.
+
+For cargo, collect the files first. Where under `target/package` they are depends
+on the cargo version: recent ones use `target/package/tmp-crate`.
+
+```yaml
+  - run: cargo publish --registry artify -p acme-core -p acme-cli
+  - run: |
+      mkdir "$RUNNER_TEMP/crates"
+      find target/package -name '*.crate' -not -path '*/tmp-registry/*' -exec cp {} "$RUNNER_TEMP/crates" \;
+      ls "$RUNNER_TEMP"/crates/*.crate    # fails if there are none
+  - id: provenance
+    uses: actions/attest-build-provenance@<commit-sha>
+    with:
+      subject-path: ${{ runner.temp }}/crates/*.crate
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: cargo
+      tenant: acme
+      packages: acme-core acme-cli
+      provenance-bundle: ${{ steps.provenance.outputs.bundle-path }}
+```
+
+The one bundle names every crate, and the step attaches it to each one in
+`packages`. If you restore `target` from a cache, delete `target/package` before
+publishing, so that crates of earlier versions are not signed again.
 
 ### VEX: say why a finding does not apply (opt-in)
 
