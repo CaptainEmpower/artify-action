@@ -482,3 +482,8 @@ action, VEX documents included, with stand-in generators and a scripted store. C
 `attest-smoke` jobs run the two actions themselves (`uses: ./`, `uses: ./attest`)
 against `testdata/smoke-server.js`, a local stub that refuses once with a `429`;
 `attest-smoke` uses the real, pinned generators.
+
+## License
+
+Licensed under either the [MIT license](LICENSE-MIT) or the
+[Apache License 2.0](LICENSE-APACHE), at your choice.
