@@ -255,4 +255,6 @@ jobs:
           RESULTS: held=${{ steps.held.outputs.attached }} new=${{ steps.new.outcome }}/${{ steps.new.outputs.attached }}
         run: |
           [ "$RESULTS" = 'held=true new=success/false' ] || { echo "::error::got '$RESULTS'"; exit 1; }
+          # Written once the registry and the store have agreed to it, just before the signature.
+          grep -l '"pkg:npm/%40acme/ui@1.1.0"' "$RUNNER_TEMP"/artify-attest-*/statement-0.json || { echo "::error::the new one never got as far as the signature"; exit 1; }
           [ ! -s "$RUNNER_TEMP/sign.log" ] || { cat "$RUNNER_TEMP/sign.log"; echo "::error::a document was sent"; exit 1; }

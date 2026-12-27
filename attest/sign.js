@@ -87,8 +87,9 @@ function predicateOf(bundle) {
 
 // Whether the version already has this document, about the bytes it has now and
 // signed by a workflow of `signer`, the repository this job signs as. Throws
-// when it would not take another, or when another would fare no better.
-async function alreadySigned({ url, token, signer, predicate, digest }, io) {
+// when it has no room for another beside the `others` this run attaches to it,
+// or when another would fare no better.
+async function alreadySigned({ url, token, signer, predicate, digest, others }, io) {
   const own = `https://github.com/${signer}/`.toLowerCase();
   const { attestations } = JSON.parse((await get(url, `Bearer ${token}`, 'the store\'s list', io)).toString('utf8'));
   let unverified;
@@ -106,8 +107,9 @@ async function alreadySigned({ url, token, signer, predicate, digest }, io) {
     throw new Error(`Artify already has it, signed, and could not verify the signature (${unverified.verificationReason || unverified.verification}). ` +
       'Another would likely fare no better; to sign again all the same, raise the document\'s version');
   }
-  if (attestations.filter((row) => row.uploaderType === 'user').length >= MAX_PER_VERSION) {
-    throw new Error(`the version already has ${MAX_PER_VERSION} attestations, and the store takes no more`);
+  const stored = attestations.filter((row) => row.uploaderType === 'user').length;
+  if (stored + others >= MAX_PER_VERSION) {
+    throw new Error(`the version already has ${stored} attestations${others ? `, and this run adds ${others} more` : ''}; the store takes no more than ${MAX_PER_VERSION}`);
   }
   return false;
 }
@@ -149,7 +151,9 @@ async function prepare(plan, { work, tenant, ecosystem, token, base, registry, s
         if (!digest) throw new Error(`the registry lists no digest for ${name}@${version}. ` +
           'Check that it is published, under this exact spelling, and not held by a publish rule');
         const url = storeUrl(base, { tenant, ecosystem, name, version });
-        use.held = await alreadySigned({ url, token, signer, predicate, digest }, io);
+        // An SBOM, a provenance bundle, and the VEX documents already prepared.
+        const others = use.subject.documents.filter((d) => !d.held && (!d.sign || d.statement)).length;
+        use.held = await alreadySigned({ url, token, signer, predicate, digest, others }, io);
         if (use.held) continue;
         await assertAttachable({ url, token }, io);
         missing.push({ name: purl(ecosystem, use.subject), digest });
@@ -244,10 +248,20 @@ async function runPrepare({ core }) {
     return;
   }
   core.setSecret(token);
-  await rewritePlan(core, async (plan, work, io) => prepare(plan, {
-    work, token, tenant: e.ATTEST_TENANT, ecosystem: e.ATTEST_ECOSYSTEM, base: e.ATTEST_URL,
-    registry: e.ATTEST_REGISTRY_URL, signer: await signerRepository(core),
-  }, io));
+  await rewritePlan(core, async (plan, work, io) => {
+    let signer;
+    try {
+      signer = await signerRepository(core);
+    } catch (err) {
+      // Not a mistake in the inputs: report it as on-failure says, and let the rest be attached.
+      for (const [file, [{ document }]] of toSign(plan)) drop(plan, file, `${document.kind} not signed, so not attached: ${err.message}`);
+      return;
+    }
+    await prepare(plan, {
+      work, token, tenant: e.ATTEST_TENANT, ecosystem: e.ATTEST_ECOSYSTEM, base: e.ATTEST_URL,
+      registry: e.ATTEST_REGISTRY_URL, signer,
+    }, io);
+  });
 }
 
 async function runSign({ core }) {

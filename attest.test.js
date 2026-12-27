@@ -8,6 +8,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
+const http = require('node:http');
 const path = require('node:path');
 const { run: planRun, plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
@@ -734,6 +735,29 @@ const cases = {
     }
   },
 
+  async 'the limit counts what users attached and what this run adds, and not a version that has the document'() {
+    const doc = twoVersions();
+    const at = listOf('1.1.0');
+    const user = { uploaderType: 'user' };
+    const held = { ...user, indexed: true, verification: 'verified', verifiedIdentity: SIGNER, predicateType: 'https://openvex.dev/ns/v0.2.0', attestationDigest: 'd1', subjectDigest: '02'.repeat(64) };
+    const run = async (list, files = { 'vex/a.openvex.json': doc }) => {
+      const s = signing({ rows: { [at]: list }, bundles: { [`${at}/d1`]: bundleOf({ predicate: doc }) } });
+      const r = await s.all(write(sandbox(), files));
+      return [s.runs().length, r.done.length, r.problems.join()];
+    };
+    assert.deepEqual(await run([...Array(99).fill(user), { uploaderType: 'system' }]), [1, 2, '']);
+    assert.deepEqual(await run([...Array(99).fill(user), held]), [1, 2, '']);
+    // Room for one of two: the second is not signed to be refused.
+    const [signatures, done, problem] = await run(Array(99).fill(user), { 'vex/a.openvex.json': doc, 'vex/b.openvex.json': { ...doc, version: 2 } });
+    assert.deepEqual([signatures, done], [1, 2]);
+    assert.match(problem, /b\.openvex\.json not signed.*has 99 attestations, and this run adds 1 more/);
+    // An SBOM of the same run takes a place too.
+    const plan = { subjects: [{ name: '@acme/ui', version: '1.1.0', documents: [{ kind: 'SBOM', file: 's' }, { kind: 'VEX', file: path.join(write(sandbox(), { 'd.json': doc }), 'd.json'), sign: true }] }], problems: [] };
+    const answer = (url) => (url.includes('attestations') ? { attestations: Array(99).fill(user) } : { versions: { '1.1.0': { dist: { integrity: `sha512-${Buffer.alloc(64, 2).toString('base64')}` } } } });
+    await prepare(plan, { work: sandbox(), tenant: 'acme', ecosystem: 'npm', token: SECRET, signer: 'acme/app' }, { fetch: async (url) => new Response(JSON.stringify(answer(url))) });
+    assert.match(plan.problems.join(), /this run adds 1 more/);
+  },
+
   async 'one document that cannot be signed does not stop another'() {
     const s = signing();
     const r = await s.all(write(sandbox(), {
@@ -748,6 +772,39 @@ const cases = {
     assert.equal(await signerRepository(token({ repository: 'acme/app', job_workflow_ref: 'acme/shared/.github/workflows/vex.yml@refs/heads/main' }), env), 'acme/shared');
     await assert.rejects(signerRepository(token({}), env), /names no workflow/);
     assert.equal(await signerRepository({}, { GITHUB_REPOSITORY: 'acme/app' }), 'acme/app');
+  },
+
+  async 'the lookup step goes by the signer in the OIDC token, and without one still leaves the rest to attach'() {
+    const claims = Buffer.from(JSON.stringify({ job_workflow_ref: 'acme/shared/.github/workflows/vex.yml@refs/heads/main' })).toString('base64url');
+    const attempt = async (getIDToken) => {
+      const dir = write(sandbox(), { 'v.json': vexDoc() });
+      const file = path.join(dir, 'plan.json');
+      const documents = [{ kind: 'SBOM', file: 'sbom.json' }, { kind: 'VEX v', file: path.join(dir, 'v.json'), sign: true }];
+      fs.writeFileSync(file, JSON.stringify({ subjects: [{ name: '@acme/ui', version: '1.2.0', documents }], problems: [] }));
+      const server = http.createServer((req, res) => res.end(JSON.stringify(
+        req.url.endsWith('/d1') ? bundleOf({ predicate: vexDoc() })
+          : req.url.startsWith('/npm/') ? { versions: { '1.2.0': { dist: { integrity: `sha512-${Buffer.alloc(64, 1).toString('base64')}` } } } }
+            : { attestations: [{ indexed: true, verification: 'verified', predicateType: 'https://openvex.dev/ns/v0.2.0', attestationDigest: 'd1', subjectDigest: '01'.repeat(64), verifiedIdentity: 'https://github.com/acme/shared/.github/workflows/vex.yml@refs/heads/main' }] },
+      )));
+      await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const out = coreStub();
+      try {
+        await withEnv({
+          ATTEST_TOKEN: SECRET, ATTEST_PLAN: file, ATTEST_TENANT: 'acme', ATTEST_ECOSYSTEM: 'npm', ATTEST_URL: base, ATTEST_REGISTRY_URL: `${base}/npm`,
+          GITHUB_REPOSITORY: 'acme/app', ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc',
+        }, () => runPrepare({ core: { ...out.core, getIDToken } }));
+      } finally {
+        server.close();
+      }
+      assert.equal(out.failed, null);
+      const { subjects, problems } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return { documents: subjects[0].documents, problems };
+    };
+    const known = await attempt(async () => `h.${claims}.s`);
+    assert.deepEqual([known.documents[1].held, known.problems], [true, []]);
+    const down = await attempt(async () => { throw new Error('Failed to get ID Token'); });
+    assert.deepEqual([down.documents.map((d) => d.kind), down.problems], [['SBOM'], ['VEX v not signed, so not attached: Failed to get ID Token']]);
   },
 
   async 'the registry asked by default is the ecosystem\'s own host'() {
