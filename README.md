@@ -252,7 +252,8 @@ steps:
 It uses the `ARTIFY_TOKEN` the first step exports. If that step has
 `export: false` or `token-only`, pass its output:
 `token: ${{ steps.<id>.outputs.token }}`. The token needs `packages:write` and
-must still be valid after the publish; raise `ttl-seconds` if publishing is slow.
+must still be valid after the publish (a step that only attaches can use
+`attestations:write` instead); raise `ttl-seconds` if publishing is slow.
 
 In a pnpm workspace, publish with `pnpm publish --no-git-checks` instead of
 `npm publish`: npm uploads `workspace:` dependency ranges as they are, and nobody
@@ -276,13 +277,15 @@ one step per package in a monorepo.
 | --- | --- | --- |
 | `ecosystem` | required | `npm` or `cargo`. The store serves no other registry ecosystem yet, so any other fails the step |
 | `tenant` | required | The `<tenant>` of your registry URL, `/t/<tenant>` |
-| `token` | `ARTIFY_TOKEN` | Credential with `packages:write` |
+| `token` | `ARTIFY_TOKEN` | Credential with `packages:write` or `attestations:write` |
 | `working-directory` | `.` | Directory of the published `package.json` or `Cargo.toml` |
 | `packages` | the crate in `working-directory`, or the only publishable one | cargo only: published crates, separated by spaces, commas or newlines |
 | `sbom` | `true` | `false` attaches no SBOM |
 | `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
 | `provenance-bundle` | — | Attach a Sigstore bundle (see below) |
 | `vex-files` | — | Attach OpenVEX documents: one file or directory per line (see below) |
+| `sign-vex` | `false` | `true` signs the `vex-files`, publicly and permanently (see below) |
+| `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex` only: where to look up the packages' digests |
 | `on-failure` | `warn` | `fail` fails the step when something is not attached |
 | `attestations-url` | `https://attestations.artify.monster` | The store |
 
@@ -427,7 +430,56 @@ published, and only to that version. With `sbom: 'false'` and no
   Artify cannot remove one. If a claim proves false, do not delete it: change its
   status to `affected` or `under_investigation`, without the justification and
   `impact_statement`, and attach it again.
-- The documents are attached **unsigned**, so Artify names no verified signer.
+- The documents are attached **unsigned** by default, so Artify names no verified signer.
+
+#### Sign them (opt-in)
+
+With `sign-vex: 'true'`, Artify shows the workflow that signed the document. The
+step signs with the job's GitHub identity through public
+[Sigstore](https://www.sigstore.dev), so there is no key to keep, and it also
+works in a private repository without GitHub Enterprise Cloud.
+
+> **This is public and permanent, also for a private repository.** Sigstore's
+> logs keep the certificate: the repository's name, owner and visibility, the
+> workflow, branch, commit and the run's URL. They get hashes of what was signed,
+> not the document or the packages' names.
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+
+steps:
+  - uses: actions/checkout@v4
+  - id: artify
+    uses: CaptainEmpower/artify-action@<commit-sha>
+    with:
+      ecosystem: cargo
+      registry-url: https://cargo.artify.monster/t/acme
+      token-mode: exchange
+      scopes: packages:read attestations:write   # signing also reads
+      export: 'false'
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: cargo
+      tenant: acme
+      token: ${{ steps.artify.outputs.token }}
+      sbom: 'false'
+      vex-files: .github/vex
+      sign-vex: 'true'
+      on-failure: fail
+```
+
+- **One signature per document**, whatever number of versions it names, and only
+  after every one of them was found in the registry.
+- **Running it again signs nothing new.** A version that already has the same
+  document, signed by a workflow of this repository, is left as it is.
+- **It never falls back to unsigned.** A document that could not be signed, or
+  whose signature Artify did not verify, is reported as `on-failure` says.
+- Artify names whichever workflow and branch ran, so run it from your default
+  branch only. Unsigned copies attached earlier stay beside the signed one.
+- The job must reach `github.com` (the pinned `cosign`), `fulcio.sigstore.dev`,
+  `rekor.sigstore.dev` and `tuf-repo-cdn.sigstore.dev`. Linux and macOS runners.
 
 ## Output
 

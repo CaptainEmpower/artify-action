@@ -314,7 +314,7 @@ function checkedDocument(file, workspace, input) {
 
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
 async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
-  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, provenanceBundle, vexFiles = '', onFailure } = inputs;
+  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, provenanceBundle, vexFiles = '', signVex = 'false', onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
       ? "this action attests npm and cargo packages; attach to an agent package with `artify-cli attestation attach`"
@@ -326,6 +326,8 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
   if (onFailure !== 'warn' && onFailure !== 'fail') throw new ConfigError(`on-failure must be 'warn' or 'fail' (got '${onFailure}')`);
   if (sbom === 'false' && sbomFile) throw new ConfigError("sbom-file is set, but sbom is 'false'");
   const wantsVex = vexFiles.trim() !== '';
+  if (signVex !== 'true' && signVex !== 'false') throw new ConfigError(`sign-vex must be 'true' or 'false' (got '${signVex}')`);
+  if (signVex === 'true' && !wantsVex) throw new ConfigError("sign-vex is 'true', but vex-files is empty");
   // VEX alone is about versions already published: the documents say which.
   const vexOnly = sbom === 'false' && !provenanceBundle && wantsVex;
   if (sbom === 'false' && !provenanceBundle && !wantsVex) {
@@ -408,6 +410,9 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
       }
     });
   }
+  if (signVex === 'true') {
+    for (const s of subjects) for (const d of s.documents) if (d.vex) d.sign = true;
+  }
   const planFile = path.join(work, 'plan.json');
   writeJson(planFile, { subjects, problems });
   return { subjects, problems, planFile };
@@ -426,6 +431,7 @@ async function run({ core }) {
       sbomFile: e.ATTEST_SBOM_FILE || '',
       provenanceBundle: e.ATTEST_PROVENANCE_BUNDLE || '',
       vexFiles: e.ATTEST_VEX_FILES || '',
+      signVex: e.ATTEST_SIGN_VEX || 'false',
       onFailure: e.ATTEST_ON_FAILURE || 'warn',
     }, {
       temp: e.RUNNER_TEMP,

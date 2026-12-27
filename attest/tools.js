@@ -1,8 +1,9 @@
-// The SBOM generators, each pinned to one version and the hash of its archive.
+// The SBOM generators and cosign, each pinned to one version and the hash of its download.
 // They are downloaded and unpacked, never installed: no package manager, no
 // install script and no dependency resolution runs. To update one, change its
 // version and every hash with it (npm: `npm view <pkg>@<version> dist.integrity`;
-// cargo-cyclonedx: the release's .sha256 files, hex turned into base64).
+// cargo-cyclonedx: the release's .sha256 files; cosign: its cosign_checksums.txt;
+// hex turned into base64).
 'use strict';
 
 const fs = require('node:fs');
@@ -13,6 +14,7 @@ const { request } = require('./request.js');
 
 const PNPM = '12.30.1';
 const CARGO_CYCLONEDX = '0.5.10';
+const COSIGN = '3.1.5';
 
 const pnpm = (target, hash) => ({
   url: `https://registry.npmjs.org/@pnpm/exe.${target}/-/exe.${target}-${PNPM}.tgz`,
@@ -23,6 +25,11 @@ const cargoCyclonedx = (triple, hash) => ({
   url: `https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-${CARGO_CYCLONEDX}/cargo-cyclonedx-${triple}.tar.xz`,
   integrity: `sha256-${hash}`,
   bin: `cargo-cyclonedx-${triple}/cargo-cyclonedx`,
+});
+// A program by itself, not an archive. The Linux builds are static.
+const cosign = (target, hash) => ({
+  url: `https://github.com/sigstore/cosign/releases/download/v${COSIGN}/cosign-${target}`,
+  integrity: `sha256-${hash}`,
 });
 
 const npm = {
@@ -50,6 +57,14 @@ const TOOLS = {
     'darwin-x64': cargoCyclonedx('x86_64-apple-darwin', 'XxTFEjeW4ninplVoYWLvcVhCGDZlhUAnC938SB5RZBw='),
     'darwin-arm64': cargoCyclonedx('aarch64-apple-darwin', 'TDnhNJTVHJ1/Y+KSPnr9tWSKeoBqntdoTb43htLi0do='),
   },
+  cosign: {
+    'linux-x64': cosign('linux-amd64', 'kSUC3vS6+BDq82shCk9R4dohT59tZk4qmiFUz8Z+4NY='),
+    'linux-x64-musl': cosign('linux-amd64', 'kSUC3vS6+BDq82shCk9R4dohT59tZk4qmiFUz8Z+4NY='),
+    'linux-arm64': cosign('linux-arm64', 'UWiTMB6ewPJZTt/Pj5Q+w7O6lvOq0rUH7/K3HmROX8o='),
+    'linux-arm64-musl': cosign('linux-arm64', 'UWiTMB6ewPJZTt/Pj5Q+w7O6lvOq0rUH7/K3HmROX8o='),
+    'darwin-x64': cosign('darwin-amd64', 'i2Ez69rx5cUN8etGAtJCoFgbY7vPX/84gxSHgcunFAM='),
+    'darwin-arm64': cosign('darwin-arm64', 'Nc/O/+aESAGfdby7LEcARe4vQmTPWtbVZPCPMn+X0T8='),
+  },
 };
 
 function hostTarget() {
@@ -62,7 +77,7 @@ async function fetchTool(name, dir, env, io) {
   const target = hostTarget();
   const tool = TOOLS[name].any ?? TOOLS[name][target];
   if (!tool) {
-    throw new Error(`no pinned ${name} build for ${target}; generate the SBOM yourself and pass it as sbom-file`);
+    throw new Error(`no pinned ${name} build for ${target}${name === 'cosign' ? '' : '; generate the SBOM yourself and pass it as sbom-file'}`);
   }
   const { status, body } = await request(tool.url, {}, `artify-attest: download of ${name}`, io);
   if (status !== 200) throw new Error(`download of ${name} answered ${status} (${tool.url})`);
@@ -73,6 +88,11 @@ async function fetchTool(name, dir, env, io) {
   }
   const root = path.join(dir, name);
   fs.mkdirSync(root, { recursive: true });
+  if (!tool.bin) {
+    const program = path.join(root, name);
+    fs.writeFileSync(program, body, { mode: 0o755 });
+    return program;
+  }
   const archive = path.join(root, 'archive');
   fs.writeFileSync(archive, body);
   // Relative names: GNU tar reads `C:\...` as a remote host.

@@ -8,15 +8,24 @@ const { request } = require('./request.js');
 
 const DEFAULT_URL = 'https://attestations.artify.monster';
 
-function storeUrl(base, { tenant, ecosystem, name, version }) {
-  const origin = new URL(base || DEFAULT_URL);
+const NO_TOKEN = 'artify-attest: no token. Pass the token output of the artify-action step as `token`, ' +
+  'or let that step export ARTIFY_TOKEN (export: true).';
+
+// Where the token may go: https, or this machine. Without a trailing slash.
+function secureUrl(url, input) {
+  const origin = new URL(url);
   const local = ['127.0.0.1', 'localhost'].includes(origin.hostname);
   if (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && local)) {
-    throw new Error(`attestations-url must start with https:// (got '${base}')`);
+    throw new Error(`${input} must start with https:// (got '${url}')`);
   }
+  return origin.toString().replace(/\/+$/, '');
+}
+
+function storeUrl(base, { tenant, ecosystem, name, version }) {
+  const origin = secureUrl(base || DEFAULT_URL, 'attestations-url');
   // Encoded once, as one segment: `@acme/ui` is `%40acme%2Fui`.
   const segments = ['t', tenant, 'attestations', ecosystem, name, version].map(encodeURIComponent);
-  return `${origin.toString().replace(/\/+$/, '')}/${segments.join('/')}`;
+  return `${origin}/${segments.join('/')}`;
 }
 
 function serverMessage(body) {
@@ -32,22 +41,24 @@ function serverMessage(body) {
 
 const HINTS = {
   401: 'The token is not valid here or has expired; ask for a longer one with ttl-seconds.',
-  403: 'The token needs packages:write for this package and tenant.',
+  403: 'The token needs packages:write or attestations:write for this package and tenant.',
   404: 'The registry has no such version for this tenant, or it is yanked. Put this step after the publish step.',
   422: 'A signed document must name the published bytes: attest the exact file that was published.',
 };
 
 // Whether a 200 or 201 is the store's own answer for a stored, indexed
 // attestation, and not, say, a proxy's page. An unindexed SBOM is not scanned.
-function isIndexed(body) {
+const isIndexed = (body) => stored(body).indexed === true;
+
+function stored(body) {
   try {
-    return JSON.parse(body.toString('utf8'))?.indexed === true;
+    return JSON.parse(body.toString('utf8')) ?? {};
   } catch {
-    return false;
+    return {};
   }
 }
 
-async function attach({ url, token, body }, io) {
+async function attach({ url, token, body, signed }, io) {
   const { status, body: answer, attempts } = await request(url, {
     method: 'PUT',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -59,7 +70,14 @@ async function attach({ url, token, body }, io) {
     if (!isIndexed(answer)) {
       throw new Error(`the store answered ${status} but did not confirm the document is indexed: ${serverMessage(answer)}`);
     }
-    return status === 201 ? 'attached' : 'already attached';
+    const outcome = status === 201 ? 'attached' : 'already attached';
+    if (!signed) return outcome;
+    // The store keeps a bundle it could not verify, and names no signer for it.
+    const { verification, verificationReason, verifiedIdentity } = stored(answer);
+    if (verification !== 'verified' || !verifiedIdentity) {
+      throw new Error(`it is stored, but Artify did not verify its signature (${verificationReason || verification || 'it gave no reason'})`);
+    }
+    return `${outcome}, signed by ${verifiedIdentity}`;
   }
   const tries = attempts > 1 ? ` after ${attempts} attempts` : '';
   throw new Error([`the store answered ${status}${tries}: ${serverMessage(answer)}`, HINTS[status]].filter(Boolean).join('. '));
@@ -71,9 +89,14 @@ async function attachAll({ subjects, problems }, { base, tenant, ecosystem, toke
   const failed = [...problems];
   for (const { name, version, documents } of subjects) {
     const url = storeUrl(base, { tenant, ecosystem, name, version });
-    for (const { kind, file } of documents) {
+    for (const { kind, file, sign, signed, held } of documents) {
       try {
-        const outcome = await attach({ url, token, body: fs.readFileSync(file) }, io);
+        if (held) {
+          done.push(`${kind} of ${name}@${version} already attached and signed`);
+          continue;
+        }
+        if (sign) throw new Error('it was not signed');
+        const outcome = await attach({ url, token, body: fs.readFileSync(file), signed }, io);
         done.push(`${kind} of ${name}@${version} ${outcome}`);
       } catch (err) {
         failed.push(`${kind} of ${name}@${version} not attached: ${err.message}`);
@@ -89,8 +112,7 @@ async function run({ core }) {
   const token = e.ATTEST_TOKEN || e.ARTIFY_TOKEN;
   core.setOutput('attached', 'false');
   if (!token) {
-    core.setFailed('artify-attest: no token. Pass the token output of the artify-action step as `token`, ' +
-      'or let that step export ARTIFY_TOKEN (export: true).');
+    core.setFailed(NO_TOKEN);
     return;
   }
   core.setSecret(token);
@@ -116,4 +138,4 @@ async function run({ core }) {
   else core.warning(summary);
 }
 
-module.exports = { run, attachAll, storeUrl };
+module.exports = { run, attachAll, storeUrl, serverMessage, secureUrl, HINTS, NO_TOKEN };
