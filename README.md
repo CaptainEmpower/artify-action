@@ -440,9 +440,12 @@ step signs with the job's GitHub identity through public
 works in a private repository without GitHub Enterprise Cloud.
 
 > **This is public and permanent, also for a private repository.** Sigstore's
-> logs keep the certificate: the repository's name, owner and visibility, the
-> workflow, branch, commit and the run's URL. They get hashes of what was signed,
-> not the document or the packages' names.
+> logs publish the certificate: the repository's name, owner and visibility, the
+> workflow, branch, commit and the run's URL.
+>
+> **The whole document is also sent to Sigstore** (`rekor.sigstore.dev`), with the
+> names, versions and digests of the packages. The log publishes only hashes of
+> it. Anyone who has a package's digest can find the entry by it.
 
 ```yaml
 permissions:
@@ -471,14 +474,21 @@ steps:
 ```
 
 - **One signature per document**, whatever number of versions it names, and only
-  after every one of them was found in the registry.
+  after every one of them was found in the registry and the store said that it
+  takes attachments to it from this token. A crate must be named as published.
 - **Running it again signs nothing new.** A version that already has the same
-  document, signed by a workflow of this repository, is left as it is.
+  document, signed by a workflow of the same repository, is left as it is. If
+  Artify could not verify that signature, the step reports it and does not sign
+  again. Only when a signature was made and could not be delivered, such as when
+  the store went down in between, does the next run make another.
+- **A version held by a publish rule** is not in the registry yet, so its
+  document is reported as not signed. Run the step again once it is released.
 - **It never falls back to unsigned.** A document that could not be signed, or
   whose signature Artify did not verify, is reported as `on-failure` says.
 - Artify names whichever workflow and branch ran, so run it from your default
   branch only. Unsigned copies attached earlier stay beside the signed one.
-- The job must reach `github.com` (the pinned `cosign`), `fulcio.sigstore.dev`,
+- The job must reach `github.com` and `release-assets.githubusercontent.com` (the
+  pinned `cosign`), `fulcio.sigstore.dev`,
   `rekor.sigstore.dev` and `tuf-repo-cdn.sigstore.dev`. Linux and macOS runners.
 
 ## Output
@@ -533,7 +543,8 @@ network and no real waiting. It also runs `attest.test.js`, which tests the atte
 action, VEX documents included, with stand-in generators and a scripted store. CI's `smoke` and
 `attest-smoke` jobs run the two actions themselves (`uses: ./`, `uses: ./attest`)
 against `testdata/smoke-server.js`, a local stub that refuses once with a `429`;
-`attest-smoke` uses the real, pinned generators.
+`attest-smoke` uses the real, pinned generators. `sign-smoke` runs `sign-vex`
+up to the signature, in a job that has no identity to sign with.
 
 ## License
 

@@ -1,6 +1,6 @@
 // Second half of the attest action: send each document sbom.js planned to
-// Artify's attestation store, and report what happened. The only place the
-// token is used. No generator runs here.
+// Artify's attestation store, and report what happened. Only this and sign.js's
+// `prepare` use the token, and neither runs a program.
 'use strict';
 
 const fs = require('node:fs');

@@ -1,13 +1,16 @@
 // Signs OpenVEX documents through public Sigstore (`sign-vex: true`), between
-// planning and attaching. Two steps, so that the token and cosign never meet:
+// planning and attaching. Two steps, so that cosign is not handed the token:
 //
 //   prepare  has the token, runs no program. Looks up what each document is
 //            about and writes one in-toto statement per document.
 //   sign     has the job's OIDC identity and not the token. Runs cosign.
 //
+// That is not a sandbox: cosign runs as the same user, as the generators do.
+//
 // A signature is public for good, so it is made last and as seldom as possible:
-// not before every version the document names is known to take it, once however
-// many versions those are, and not again for a version that already has it.
+// not before every version the document names is known to take it from this
+// token, once however many versions those are, and not again for a version that
+// already has it, verified or not.
 //
 // Both rewrite the plan file. attach.js sends no document that still says
 // `sign`, so one that could not be signed is reported, never sent unsigned.
@@ -25,6 +28,7 @@ const { storeUrl, serverMessage, secureUrl, HINTS, NO_TOKEN } = require('./attac
 const STATEMENT = 'https://in-toto.io/Statement/v1';
 const PREDICATE = 'https://openvex.dev/ns';
 const PAYLOAD = 'application/vnd.in-toto+json';
+const MAX_PER_VERSION = 100; // the store's own limit
 
 // The log cosign writes to. Artify checks bundles against log keys it has
 // pinned; cosign's own default can move to a newer log whose key it lacks.
@@ -41,11 +45,12 @@ async function get(url, authorization, what, io) {
 
 // ------------------------------------------------------ what the registry serves
 
-// Where cargo's index keeps a crate, by the length of its name.
+// Where cargo's index keeps a crate, by the length of its name. Artify finds the
+// crate by the last segment, in the spelling it was published under.
 function indexPath(crate) {
   const name = crate.toLowerCase();
-  if (name.length < 3) return `${name.length}/${name}`;
-  return name.length === 3 ? `3/${name[0]}/${name}` : `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
+  if (name.length < 3) return `${name.length}/${crate}`;
+  return name.length === 3 ? `3/${name[0]}/${crate}` : `${name.slice(0, 2)}/${name.slice(2, 4)}/${crate}`;
 }
 
 const REGISTRIES = {
@@ -80,17 +85,40 @@ function predicateOf(bundle) {
   }
 }
 
-// Whether the version already has this document, signed by a workflow of this repository.
-async function alreadySigned({ url, token, repository, predicate }, io) {
-  const own = `https://github.com/${repository}/`.toLowerCase();
+// Whether the version already has this document, about the bytes it has now and
+// signed by a workflow of `signer`, the repository this job signs as. Throws
+// when it would not take another, or when another would fare no better.
+async function alreadySigned({ url, token, signer, predicate, digest }, io) {
+  const own = `https://github.com/${signer}/`.toLowerCase();
   const { attestations } = JSON.parse((await get(url, `Bearer ${token}`, 'the store\'s list', io)).toString('utf8'));
+  let unverified;
   for (const row of attestations) {
-    if (!row.indexed || row.verification !== 'verified' || !row.predicateType?.startsWith(PREDICATE)) continue;
-    if (!row.verifiedIdentity?.toLowerCase().startsWith(own)) continue;
+    const verified = row.verification === 'verified';
+    const identity = verified ? row.verifiedIdentity : row.claimedIdentity;
+    if (!row.indexed || !row.predicateType?.startsWith(PREDICATE) || !identity?.toLowerCase().startsWith(own)) continue;
+    if (!Object.values(digest).includes(row.subjectDigest)) continue;
     const stored = await get(`${url}/${encodeURIComponent(row.attestationDigest)}`, `Bearer ${token}`, 'a stored document', io);
-    if (isDeepStrictEqual(predicateOf(stored), predicate)) return true;
+    if (!isDeepStrictEqual(predicateOf(stored), predicate)) continue;
+    if (verified) return true;
+    unverified = row;
+  }
+  if (unverified) {
+    throw new Error(`Artify already has it, signed, and could not verify the signature (${unverified.verificationReason || unverified.verification}). ` +
+      'Another would likely fare no better; to sign again all the same, raise the document\'s version');
+  }
+  if (attestations.filter((row) => row.uploaderType === 'user').length >= MAX_PER_VERSION) {
+    throw new Error(`the version already has ${MAX_PER_VERSION} attestations, and the store takes no more`);
   }
   return false;
+}
+
+// Whether the store would take an attachment to this version from this token. It
+// checks both before it reads the document, and refuses an empty one with a 400.
+async function assertAttachable({ url, token }, io) {
+  const { status, body } = await request(url, {
+    method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '', redirect: 'manual',
+  }, 'artify-attest: check that the document can be attached', io);
+  if (status !== 400) throw new Error([`the store would not take it: it answered ${status}: ${serverMessage(body)}`, HINTS[status]].filter(Boolean).join('. '));
 }
 
 // --------------------------------------------------------------------- prepare
@@ -108,7 +136,7 @@ function toSign(plan) {
   return files;
 }
 
-async function prepare(plan, { work, tenant, ecosystem, token, base, registry, repository }, io) {
+async function prepare(plan, { work, tenant, ecosystem, token, base, registry, signer }, io) {
   const from = registryUrl(registry, { tenant, ecosystem });
   for (const [i, [file, uses]] of [...toSign(plan)].entries()) {
     const { kind } = uses[0].document;
@@ -118,10 +146,13 @@ async function prepare(plan, { work, tenant, ecosystem, token, base, registry, r
       for (const use of uses) {
         const { name, version } = use.subject;
         const digest = await REGISTRIES[ecosystem]({ base: from, token, name, version }, io);
-        if (!digest) throw new Error(`the registry has no digest for ${name}@${version}. Was it published?`);
+        if (!digest) throw new Error(`the registry lists no digest for ${name}@${version}. ` +
+          'Check that it is published, under this exact spelling, and not held by a publish rule');
         const url = storeUrl(base, { tenant, ecosystem, name, version });
-        use.held = await alreadySigned({ url, token, repository, predicate }, io);
-        if (!use.held) missing.push({ name: purl(ecosystem, use.subject), digest });
+        use.held = await alreadySigned({ url, token, signer, predicate, digest }, io);
+        if (use.held) continue;
+        await assertAttachable({ url, token }, io);
+        missing.push({ name: purl(ecosystem, use.subject), digest });
       }
       const statement = path.join(work, `statement-${i}.json`);
       if (missing.length > 0) {
@@ -193,6 +224,18 @@ async function rewritePlan(core, fn) {
   }
 }
 
+// The repository Sigstore will name as the signer: the one that holds the
+// workflow file, which for a reusable workflow is not the one that runs it.
+// Without an OIDC identity nothing can be signed, so nothing depends on it.
+async function signerRepository(core, env = process.env) {
+  if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) return env.GITHUB_REPOSITORY;
+  const [, claims] = (await core.getIDToken('sigstore')).split('.');
+  const { job_workflow_ref: ref } = JSON.parse(Buffer.from(claims, 'base64url').toString('utf8'));
+  const [, repository] = /^([^/]+\/[^/]+)\//.exec(ref) ?? [];
+  if (!repository) throw new Error(`the job's OIDC token names no workflow (job_workflow_ref is '${ref}')`);
+  return repository;
+}
+
 async function runPrepare({ core }) {
   const e = process.env;
   const token = e.ATTEST_TOKEN || e.ARTIFY_TOKEN;
@@ -201,9 +244,9 @@ async function runPrepare({ core }) {
     return;
   }
   core.setSecret(token);
-  await rewritePlan(core, (plan, work, io) => prepare(plan, {
+  await rewritePlan(core, async (plan, work, io) => prepare(plan, {
     work, token, tenant: e.ATTEST_TENANT, ecosystem: e.ATTEST_ECOSYSTEM, base: e.ATTEST_URL,
-    registry: e.ATTEST_REGISTRY_URL, repository: e.GITHUB_REPOSITORY,
+    registry: e.ATTEST_REGISTRY_URL, signer: await signerRepository(core),
   }, io));
 }
 
@@ -211,4 +254,4 @@ async function runSign({ core }) {
   await rewritePlan(core, (plan, work, io) => sign(plan, { work }, io));
 }
 
-module.exports = { prepare, sign, runPrepare, runSign, indexPath, SIGNING_CONFIG };
+module.exports = { prepare, sign, runPrepare, runSign, indexPath, signerRepository, SIGNING_CONFIG };

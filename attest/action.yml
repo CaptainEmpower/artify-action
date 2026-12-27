@@ -54,9 +54,10 @@ inputs:
     description: >-
       'true': sign the vex-files through public Sigstore with this job's GitHub
       identity, so Artify names this workflow as their signer. PERMANENT AND
-      PUBLIC: the repository's name, owner and visibility, the workflow, branch,
-      commit and run go to public logs, also for a private repository; the
-      documents do not. 'false' (default): attach them unsigned. Needs
+      PUBLIC, also for a private repository: the repository's name, owner and
+      visibility, the workflow, branch, commit and run. The documents and the
+      packages' names are sent to Sigstore too, which publishes only their
+      hashes; see the README. 'false' (default): attach them unsigned. Needs
       `permissions: id-token: write`.
     required: false
     default: 'false'
@@ -130,13 +131,15 @@ runs:
           const { runPrepare } = require(require('path').join(process.env.ACTION_PATH, 'sign.js'));
           await runPrepare({ core });
 
-    # Runs cosign, with the job's OIDC identity; is not given the token.
+    # Runs cosign, with the job's OIDC identity. Not with the token: the root
+    # action exports it to the whole job, so it is blanked here.
     - name: Sign the VEX documents
       if: ${{ inputs.sign-vex == 'true' }}
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
         ACTION_PATH: ${{ steps.path.outputs.action_path }}
         ATTEST_PLAN: ${{ steps.plan.outputs.plan }}
+        ARTIFY_TOKEN: ''
       with:
         script: |
           const { runSign } = require(require('path').join(process.env.ACTION_PATH, 'sign.js'));

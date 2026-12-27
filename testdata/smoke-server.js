@@ -14,8 +14,8 @@
 //
 // GET: the registry's entry for @acme/ui, and a store in which version 1.2.0
 // already has the VEX document of testdata/attest/vex, signed by a workflow of
-// this repository. So sign-vex looks everything up and has nothing to sign: CI
-// must not sign, because a signature is public for good. Not logged.
+// this repository, so sign-vex has nothing to sign for it. Version 1.1.0 has
+// none. Not logged.
 'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
@@ -46,6 +46,8 @@ function exchange(req, res, body) {
 let attaches = 0;
 const held = new Set();
 function attach(req, res, body) {
+  // sign-vex asks this way whether an attachment would be taken. Not logged.
+  if (body === '') return answer(res, 400, { error: 'invalid_document' });
   attaches += 1;
   const doc = JSON.parse(body);
   const status = (() => {
@@ -73,18 +75,21 @@ function attach(req, res, body) {
   answer(res, status, refusals[status] ?? { indexed: true }, status === 429 ? { 'retry-after': '1' } : {});
 }
 
+const dist = { integrity: `sha512-${Buffer.alloc(64, 1).toString('base64')}` };
 const VERSION = '/t/acme/attestations/npm/%40acme%2Fui/1.2.0';
 function lookUp(req, res) {
   if (req.headers.authorization !== 'Bearer smoke-token') return answer(res, 401, { error: 'unauthorized' });
   if (req.url === '/t/acme/@acme%2Fui') {
-    return answer(res, 200, { versions: { '1.2.0': { dist: { integrity: `sha512-${Buffer.alloc(64, 1).toString('base64')}` } } } });
+    return answer(res, 200, { versions: { '1.1.0': { dist }, '1.2.0': { dist } } });
   }
   if (req.url === VERSION) {
     return answer(res, 200, { attestations: [{
       indexed: true, verification: 'verified', predicateType: 'https://openvex.dev/ns/v0.2.0', attestationDigest: 'held',
+      subjectDigest: '01'.repeat(64),
       verifiedIdentity: `https://github.com/${process.env.GITHUB_REPOSITORY}/.github/workflows/vex.yml@refs/heads/main`,
     }] });
   }
+  if (req.url === VERSION.replace('1.2.0', '1.1.0')) return answer(res, 200, { attestations: [] });
   if (req.url === `${VERSION}/held`) {
     const predicate = JSON.parse(fs.readFileSync(path.join(__dirname, 'attest/vex/ms.openvex.json'), 'utf8'));
     const payload = Buffer.from(JSON.stringify({ predicate })).toString('base64');
