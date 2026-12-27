@@ -11,9 +11,15 @@
 // ends in `unpublished` is a 404, a document with a `mismatch` field is a 422,
 // and the rest are stored and indexed: 201, or 200 for bytes already
 // held. It logs one JSON object per request.
+//
+// GET: the registry's entry for @acme/ui, and a store in which version 1.2.0
+// already has the VEX document of testdata/attest/vex, signed by a workflow of
+// this repository, so sign-vex has nothing to sign for it. Version 1.1.0 has
+// none. Not logged.
 'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
+const path = require('node:path');
 const { createHash } = require('node:crypto');
 
 const [port, log] = [Number(process.argv[2]), process.argv[3]];
@@ -40,6 +46,8 @@ function exchange(req, res, body) {
 let attaches = 0;
 const held = new Set();
 function attach(req, res, body) {
+  // sign-vex asks this way whether an attachment would be taken. Not logged.
+  if (body === '') return answer(res, 400, { error: 'invalid_document' });
   attaches += 1;
   const doc = JSON.parse(body);
   const status = (() => {
@@ -67,8 +75,32 @@ function attach(req, res, body) {
   answer(res, status, refusals[status] ?? { indexed: true }, status === 429 ? { 'retry-after': '1' } : {});
 }
 
+const dist = { integrity: `sha512-${Buffer.alloc(64, 1).toString('base64')}` };
+const VERSION = '/t/acme/attestations/npm/%40acme%2Fui/1.2.0';
+function lookUp(req, res) {
+  if (req.headers.authorization !== 'Bearer smoke-token') return answer(res, 401, { error: 'unauthorized' });
+  if (req.url === '/t/acme/@acme%2Fui') {
+    return answer(res, 200, { versions: { '1.1.0': { dist }, '1.2.0': { dist } } });
+  }
+  if (req.url === VERSION) {
+    return answer(res, 200, { attestations: [{
+      indexed: true, verification: 'verified', predicateType: 'https://openvex.dev/ns/v0.2.0', attestationDigest: 'held',
+      subjectDigest: '01'.repeat(64),
+      verifiedIdentity: `https://github.com/${process.env.GITHUB_REPOSITORY}/.github/workflows/vex.yml@refs/heads/main`,
+    }] });
+  }
+  if (req.url === VERSION.replace('1.2.0', '1.1.0')) return answer(res, 200, { attestations: [] });
+  if (req.url === `${VERSION}/held`) {
+    const predicate = JSON.parse(fs.readFileSync(path.join(__dirname, 'attest/vex/ms.openvex.json'), 'utf8'));
+    const payload = Buffer.from(JSON.stringify({ predicate })).toString('base64');
+    return answer(res, 200, { dsseEnvelope: { payloadType: 'application/vnd.in-toto+json', payload } });
+  }
+  return answer(res, 404, { error: 'not_found' });
+}
+
+const handlers = { PUT: attach, GET: lookUp };
 http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
-  req.on('end', () => (req.method === 'PUT' ? attach : exchange)(req, res, body));
+  req.on('end', () => (handlers[req.method] ?? exchange)(req, res, body));
 }).listen(port, '127.0.0.1');

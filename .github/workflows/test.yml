@@ -192,3 +192,69 @@ jobs:
           [ "$RESULTS" = "$want" ] || { echo "::error::got '$RESULTS', expected '$want'"; exit 1; }
           node testdata/check-attest-log.js "$RUNNER_TEMP/attest.log"
           [ -z "$(git status --porcelain)" ] || { git status --porcelain; echo "::error::the action left files in the checkout"; exit 1; }
+
+  # sign-vex up to the signature. A signature is public for good, so this job has
+  # no `id-token: write`: whatever the code does, it has nothing to sign with.
+  sign-smoke:
+    name: sign smoke (uses ./attest with sign-vex, signs nothing)
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    runs-on: ${{ vars.CI_RUNNER_DEFAULT || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    env:
+      STORE: http://127.0.0.1:18473
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: The pinned cosign downloads, matches its hash and runs
+        run: |
+          node -e "
+            const { fetchTool } = require('./attest/tools.js');
+            fetchTool('cosign', process.env.RUNNER_TEMP, process.env, { log: console.log })
+              .then((program) => require('child_process').execFileSync(program, ['version'], { stdio: 'inherit' }))
+              .catch((err) => { console.error(err); process.exit(1); });"
+      - name: Start the stub registry
+        run: |
+          node testdata/smoke-server.js 18473 "$RUNNER_TEMP/sign.log" &
+          for _ in $(seq 50); do
+            if node -e "require('net').connect(18473,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"; then exit 0; fi
+            sleep 0.1
+          done
+          echo "::error::the stub never listened"; exit 1
+      # The store already has this one, signed.
+      - id: held
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          token: smoke-token
+          sbom: 'false'
+          vex-files: testdata/attest/vex/ms.openvex.json
+          sign-vex: 'true'
+          registry-url: ${{ env.STORE }}/t/acme
+          attestations-url: ${{ env.STORE }}
+          on-failure: fail
+      # This one is new, so it gets as far as the signature.
+      - run: sed 's/ui@1\.2\.0/ui@1.1.0/' testdata/attest/vex/ms.openvex.json > new.openvex.json
+      - id: new
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          token: smoke-token
+          sbom: 'false'
+          vex-files: new.openvex.json
+          sign-vex: 'true'
+          registry-url: ${{ env.STORE }}/t/acme
+          attestations-url: ${{ env.STORE }}
+      - name: The signed one was recognised, and the new one was not sent unsigned
+        env:
+          RESULTS: held=${{ steps.held.outputs.attached }} new=${{ steps.new.outcome }}/${{ steps.new.outputs.attached }}
+        run: |
+          [ "$RESULTS" = 'held=true new=success/false' ] || { echo "::error::got '$RESULTS'"; exit 1; }
+          # Written once the registry and the store have agreed to it, just before the signature.
+          grep -l '"pkg:npm/%40acme/ui@1.1.0"' "$RUNNER_TEMP"/artify-attest-*/statement-0.json || { echo "::error::the new one never got as far as the signature"; exit 1; }
+          [ ! -s "$RUNNER_TEMP/sign.log" ] || { cat "$RUNNER_TEMP/sign.log"; echo "::error::a document was sent"; exit 1; }

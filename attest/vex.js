@@ -123,7 +123,7 @@ const sameName = (ecosystem) => (a, b) => {
   const key = (n) => (ecosystem === 'cargo' ? crateKey(n) : n);
   return key(a) === key(b);
 };
-const planned = ({ file, label }) => ({ kind: `VEX ${label}`, file });
+const planned = ({ file, label }) => ({ kind: `VEX ${label}`, file, vex: true });
 
 const names = (document, ecosystem) => document.claims.some(({ product }) => product.ecosystem === ecosystem);
 
