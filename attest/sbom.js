@@ -16,7 +16,7 @@ const { execFileSync } = require('node:child_process');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const vex = require('./vex.js');
 const { readSboms } = require('./sbom-files.js');
-const { archives } = require('./provenance.js');
+const { archives, assertCheckout } = require('./provenance.js');
 
 class ConfigError extends Error {}
 
@@ -318,7 +318,7 @@ function checkedDocument(file, workspace, input) {
 }
 
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
-async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
+async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
   const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
@@ -407,13 +407,15 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
   }
   if (wantsProvenance) {
     await attempt('no provenance', async () => {
-      const builtFile = archives(signProvenanceFiles, realWorkspace, ecosystem);
+      assertCheckout(dir, commit);
+      const built = archives(signProvenanceFiles, realWorkspace, ecosystem);
       for (const s of subjects) {
         // One file for all: they get one signature.
         await attempt(`no provenance of ${s.name}@${s.version}`, () => {
-          s.documents.push({ kind: 'provenance', file: path.join(work, 'provenance.json'), sign: true, built: builtFile(s) });
+          s.documents.push({ kind: 'provenance', file: path.join(work, 'provenance.json'), sign: true, built: built.digests(s) });
         });
       }
+      problems.push(...built.faults());
     });
   }
   if (wantsVex) {
@@ -484,6 +486,7 @@ async function run({ core }) {
     }, {
       temp: e.RUNNER_TEMP,
       workspace: e.GITHUB_WORKSPACE,
+      commit: e.GITHUB_SHA,
       io: { log: (line) => core.warning(line) },
       log: (line) => core.info(line),
       warn: (line) => core.warning(line),

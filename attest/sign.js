@@ -94,7 +94,8 @@ function predicateOf(bundle) {
 
 // Whether the version already has this document, about the bytes it has now and
 // signed by a workflow of `signer`, the repository this job signs as. Without a
-// `predicate`, any document of `type` will do: each run's provenance differs. Throws
+// `predicate`, any verified document of `type` will do: each run's provenance
+// differs, and who signed an unverified one is only what its uploader says. Throws
 // when it has no room for another beside the `others` this run attaches to it,
 // or when another would fare no better.
 async function alreadySigned({ url, token, signer, type, predicate, digest, others }, io) {
@@ -105,7 +106,7 @@ async function alreadySigned({ url, token, signer, type, predicate, digest, othe
     const verified = row.verification === 'verified';
     const identity = verified ? row.verifiedIdentity : row.claimedIdentity;
     if (!row.indexed || !row.predicateType?.startsWith(type) || !identity?.toLowerCase().startsWith(own)) continue;
-    if (!Object.values(digest).includes(row.subjectDigest)) continue;
+    if (!Object.values(digest).includes(row.subjectDigest) || !(verified || predicate)) continue;
     if (predicate) {
       const stored = await get(`${url}/${encodeURIComponent(row.attestationDigest)}`, `Bearer ${token}`, 'a stored document', io);
       if (!isDeepStrictEqual(predicateOf(stored), predicate)) continue;
@@ -115,7 +116,7 @@ async function alreadySigned({ url, token, signer, type, predicate, digest, othe
   }
   if (unverified) {
     throw new Error(`Artify already has it, signed, and could not verify the signature (${unverified.verificationReason || unverified.verification}). ` +
-      `Another would likely fare no better${predicate ? '; to sign again all the same, raise the document\'s version' : ''}`);
+      'Another would likely fare no better; to sign again all the same, raise the document\'s version');
   }
   const stored = attestations.filter((row) => row.uploaderType === 'user');
   if (stored.length + others.length < MAX_PER_VERSION) return false;

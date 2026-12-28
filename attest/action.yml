@@ -62,7 +62,7 @@ inputs:
       relative to the workspace. Works in a private repository without GitHub
       Enterprise Cloud. PERMANENT AND PUBLIC, also for a private repository: see
       sign-vex for what Sigstore publishes. One signature covers every package of
-      the step. Not with provenance-bundle. Needs `permissions: id-token: write`.
+      the step. The checkout must be at the run's own commit. Not with provenance-bundle. Needs `permissions: id-token: write`.
       Empty signs none.
     required: false
     default: ''
@@ -80,7 +80,8 @@ inputs:
       'true': sign the vex-files through public Sigstore with this job's GitHub
       identity, so Artify names this workflow as their signer. PERMANENT AND
       PUBLIC, also for a private repository: the repository's name, owner and
-      visibility, the workflow, branch, commit and run. The documents and the
+      visibility, the workflow, branch, commit and run, the event, the runner's
+      type, and the deployment environment's name if the job has one. The documents and the
       packages' names are sent to Sigstore too, which publishes only their
       hashes; see the README. 'false' (default): attach them unsigned. Needs
       `permissions: id-token: write`.

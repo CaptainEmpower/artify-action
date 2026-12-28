@@ -7,6 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 
 const PREDICATE_TYPE = 'https://slsa.dev/provenance/v1';
 
@@ -18,29 +19,47 @@ const ARCHIVE = {
 
 const isFile = (file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
 
-// A function that gives the digests of a subject's published file, or throws.
-// `input`: a file or directory per line. `cargo publish` leaves the files in
+// The statement names the commit GitHub says the run is about. A job that has
+// checked out another one would sign a false statement, for good: refuse.
+function assertCheckout(dir, commit) {
+  let head;
+  try {
+    head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  } catch (err) {
+    throw new Error(`cannot tell which commit is checked out: ${String(err.stderr || err.message).trim()}`);
+  }
+  if (head !== commit) {
+    throw new Error(`the checkout is at ${head}, but this run is about ${commit}, which is what the signature would say. Run the workflow on the commit to publish`);
+  }
+}
+
+// The files `input` names, a file or directory per line. `digests` gives those
+// of a subject's published file, or throws. `faults` says which lines are of no
+// use, once every subject has been asked for. `cargo publish` leaves the files in
 // `tmp-crate` under target/package, and `cargo package` in target/package itself.
 function archives(input, workspace, ecosystem) {
   const entries = input.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const places = entries.map((entry) => {
-    const full = path.resolve(workspace, entry);
-    if (!fs.existsSync(full)) throw new Error(`sign-provenance-files ${entry} does not exist`);
-    return full;
-  });
-  return (subject) => {
+  const places = entries.map((entry) => path.resolve(workspace, entry));
+  const used = new Set();
+  const digests = (subject) => {
     const wanted = ARCHIVE[ecosystem](subject);
     const files = places.flatMap((place) => (isFile(place)
       ? [place].filter((file) => path.basename(file) === wanted)
       : [path.join(place, wanted), path.join(place, 'tmp-crate', wanted)].filter(isFile)));
     if (files.length === 0) throw new Error(`sign-provenance-files holds no ${wanted}`);
     const found = files.map((file) => {
+      used.add(file);
       const bytes = fs.readFileSync(file);
       return { sha256: createHash('sha256').update(bytes).digest('hex'), sha512: createHash('sha512').update(bytes).digest('hex') };
     });
     if (found.some((digest) => digest.sha256 !== found[0].sha256)) throw new Error(`sign-provenance-files holds different files called ${wanted}`);
     return found[0];
   };
+  const faults = () => entries.flatMap((entry, i) => {
+    if (!fs.existsSync(places[i])) return [`sign-provenance-files ${entry} does not exist`];
+    return isFile(places[i]) && !used.has(places[i]) ? [`sign-provenance-files ${entry} is the file of no package of this step`] : [];
+  });
+  return { digests, faults };
 }
 
 // What actions/attest-build-provenance says, from the same source: the claims of
@@ -69,4 +88,4 @@ function predicateFrom(claims, server = 'https://github.com') {
   };
 }
 
-module.exports = { archives, predicateFrom, PREDICATE_TYPE };
+module.exports = { archives, assertCheckout, predicateFrom, PREDICATE_TYPE };

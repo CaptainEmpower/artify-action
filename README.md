@@ -359,8 +359,9 @@ are two ways to sign it; each needs `id-token: write`:
 > **This is public and permanent, also for a private repository.** What Sigstore
 > gets and publishes is the same as for [signed VEX documents](#sign-them-opt-in):
 > it publishes the repository's name, owner and visibility, the workflow, branch,
-> commit and run. It is sent the packages' names and versions too, and publishes
-> only hashes of those.
+> commit and run, the event, the runner's type, and the name of the job's
+> deployment environment if it has one. It is sent the packages' names and
+> versions too, and publishes only hashes of those.
 
 Name the files that this job built and published, in the job that did so:
 
@@ -384,8 +385,14 @@ Name the files that this job built and published, in the job that did so:
 - **One signature for all packages of the step**, so one public log entry.
 - **Running it again signs nothing new** for a version that already has verified
   provenance from a workflow of the same repository.
+  Provenance that Artify could not verify does not count, so another is signed.
+- **The checkout must be at the run's own commit**, because the statement names
+  that one. If the job checked out another, nothing is signed.
 - Do not use it for versions published earlier or elsewhere: the statement would
   say that this run built them.
+- **It cannot release a version that a publish rule holds**, such as a signature
+  policy that asks for this provenance: the registry does not list the version
+  yet, so there is nothing to compare the file with. Use `provenance-bundle` there.
 - The token needs `packages:read` too. The step reaches the same hosts, and runs on
   the same systems, as for signing VEX documents.
 
@@ -536,7 +543,10 @@ works in a private repository without GitHub Enterprise Cloud.
 
 > **This is public and permanent, also for a private repository.** Sigstore's
 > logs publish the certificate: the repository's name, owner and visibility, the
-> workflow, branch, commit and the run's URL.
+> workflow, branch, commit and the run's URL, the event, the runner's type, and the
+> name of the job's deployment environment if it has one. The
+> [full list](https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md) also has
+> numeric ids and the subject of the job's OIDC token.
 >
 > **The whole document is also sent to Sigstore** (`rekor.sigstore.dev`), with the
 > names, versions and digests of the packages. The log publishes only hashes of
