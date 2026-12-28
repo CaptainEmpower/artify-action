@@ -1,8 +1,10 @@
-// Signs OpenVEX documents through public Sigstore (`sign-vex: true`), between
-// planning and attaching. Two steps, so that cosign is not handed the token:
+// Signs OpenVEX documents (`sign-vex: true`) and build provenance
+// (`sign-provenance-files`) through public Sigstore, between planning and
+// attaching. Two steps, so that cosign is not handed the token:
 //
 //   prepare  has the token, runs no program. Looks up what each document is
-//            about and writes one in-toto statement per document.
+//            about and writes one in-toto statement per document, and one for
+//            the provenance of all packages.
 //   sign     has the job's OIDC identity and not the token. Runs cosign.
 //
 // That is not a sandbox: cosign runs as the same user, as the generators do.
@@ -24,10 +26,14 @@ const { execFileSync } = require('node:child_process');
 const { request } = require('./request.js');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const { cleanEnv } = require('./sbom.js');
+const provenance = require('./provenance.js');
 const { storeUrl, serverMessage, secureUrl, HINTS, NO_TOKEN } = require('./attach.js');
 
 const STATEMENT = 'https://in-toto.io/Statement/v1';
-const PREDICATE = 'https://openvex.dev/ns';
+// What the types of the two kinds of document start with.
+const OPENVEX = 'https://openvex.dev/ns';
+const SLSA = 'https://slsa.dev/provenance/';
+const NO_IDENTITY = "the job needs 'permissions: id-token: write'";
 const PAYLOAD = 'application/vnd.in-toto+json';
 const MAX_PER_VERSION = 100; // the store's own limit
 
@@ -87,26 +93,29 @@ function predicateOf(bundle) {
 }
 
 // Whether the version already has this document, about the bytes it has now and
-// signed by a workflow of `signer`, the repository this job signs as. Throws
+// signed by a workflow of `signer`, the repository this job signs as. Without a
+// `predicate`, any document of `type` will do: each run's provenance differs. Throws
 // when it has no room for another beside the `others` this run attaches to it,
 // or when another would fare no better.
-async function alreadySigned({ url, token, signer, predicate, digest, others }, io) {
+async function alreadySigned({ url, token, signer, type, predicate, digest, others }, io) {
   const own = `https://github.com/${signer}/`.toLowerCase();
   const { attestations } = JSON.parse((await get(url, `Bearer ${token}`, 'the store\'s list', io)).toString('utf8'));
   let unverified;
   for (const row of attestations) {
     const verified = row.verification === 'verified';
     const identity = verified ? row.verifiedIdentity : row.claimedIdentity;
-    if (!row.indexed || !row.predicateType?.startsWith(PREDICATE) || !identity?.toLowerCase().startsWith(own)) continue;
+    if (!row.indexed || !row.predicateType?.startsWith(type) || !identity?.toLowerCase().startsWith(own)) continue;
     if (!Object.values(digest).includes(row.subjectDigest)) continue;
-    const stored = await get(`${url}/${encodeURIComponent(row.attestationDigest)}`, `Bearer ${token}`, 'a stored document', io);
-    if (!isDeepStrictEqual(predicateOf(stored), predicate)) continue;
+    if (predicate) {
+      const stored = await get(`${url}/${encodeURIComponent(row.attestationDigest)}`, `Bearer ${token}`, 'a stored document', io);
+      if (!isDeepStrictEqual(predicateOf(stored), predicate)) continue;
+    }
     if (verified) return true;
     unverified = row;
   }
   if (unverified) {
     throw new Error(`Artify already has it, signed, and could not verify the signature (${unverified.verificationReason || unverified.verification}). ` +
-      'Another would likely fare no better; to sign again all the same, raise the document\'s version');
+      `Another would likely fare no better${predicate ? '; to sign again all the same, raise the document\'s version' : ''}`);
   }
   const stored = attestations.filter((row) => row.uploaderType === 'user');
   if (stored.length + others.length < MAX_PER_VERSION) return false;
@@ -144,31 +153,60 @@ function toSign(plan) {
   return files;
 }
 
-async function prepare(plan, { work, tenant, ecosystem, token, base, registry, signer }, io) {
-  const from = registryUrl(registry, { tenant, ecosystem });
+// One version's part of a statement, or null when the version has the document,
+// signed. `built`: the digests of the job's own file, for provenance.
+async function statementSubject(subject, { type, predicate, built }, { tenant, ecosystem, token, base, from, signer }, io) {
+  const { name, version } = subject;
+  const digest = await REGISTRIES[ecosystem]({ base: from, token, name, version }, io);
+  if (!digest) throw new Error(`the registry lists no digest for ${name}@${version}. ` +
+    'Check that it is published, under this exact spelling, and not held by a publish rule');
+  if (built && Object.entries(digest).some(([algorithm, hex]) => built[algorithm] !== hex)) {
+    throw new Error('the registry serves other bytes than the file in sign-provenance-files. Name the exact file that was published');
+  }
+  const url = storeUrl(base, { tenant, ecosystem, name, version });
+  // An SBOM, a provenance bundle, and the documents already prepared.
+  const others = subject.documents.filter((d) => !d.held && (!d.sign || d.statement));
+  if (await alreadySigned({ url, token, signer, type, predicate, digest, others }, io)) return null;
+  await assertAttachable({ url, token }, io);
+  // Verifiers look a file up by its SHA-256; npm's registry gives only a SHA-512.
+  return { name: purl(ecosystem, subject), digest: built ? { ...digest, sha256: built.sha256 } : digest };
+}
+
+async function prepare(plan, { work, tenant, ecosystem, token, base, registry, signer, claims }, io) {
+  const target = { tenant, ecosystem, token, base, signer, from: registryUrl(registry, { tenant, ecosystem }) };
   for (const [i, [file, uses]] of [...toSign(plan)].entries()) {
-    const { kind } = uses[0].document;
+    const { kind, built } = uses[0].document;
+    const statement = path.join(work, `statement-${i}.json`);
+    const write = (subject, predicateType, predicate) => {
+      if (subject.length > 0) fs.writeFileSync(statement, JSON.stringify({ _type: STATEMENT, subject, predicateType, predicate }));
+    };
+    const settle = ({ document }, part) => Object.assign(document, part ? { statement } : { sign: undefined, held: true });
     try {
-      const predicate = JSON.parse(fs.readFileSync(file, 'utf8'));
-      const missing = [];
-      for (const use of uses) {
-        const { name, version } = use.subject;
-        const digest = await REGISTRIES[ecosystem]({ base: from, token, name, version }, io);
-        if (!digest) throw new Error(`the registry lists no digest for ${name}@${version}. ` +
-          'Check that it is published, under this exact spelling, and not held by a publish rule');
-        const url = storeUrl(base, { tenant, ecosystem, name, version });
-        // An SBOM, a provenance bundle, and the VEX documents already prepared.
-        const others = use.subject.documents.filter((d) => !d.held && (!d.sign || d.statement));
-        use.held = await alreadySigned({ url, token, signer, predicate, digest, others }, io);
-        if (use.held) continue;
-        await assertAttachable({ url, token }, io);
-        missing.push({ name: purl(ecosystem, use.subject), digest });
+      if (built) {
+        if (!claims) throw new Error(NO_IDENTITY);
+        const predicate = provenance.predicateFrom(claims, process.env.GITHUB_SERVER_URL);
+        const parts = [];
+        // Each package stands by itself: one that cannot be signed for is left out.
+        for (const use of uses) {
+          const { subject, document } = use;
+          try {
+            const part = await statementSubject(subject, { type: SLSA, built: document.built }, target, io);
+            settle(use, part);
+            if (part) parts.push(part);
+          } catch (err) {
+            subject.documents = subject.documents.filter((d) => d !== document);
+            plan.problems.push(`${kind} of ${subject.name}@${subject.version} not signed, so not attached: ${err.message}`);
+          }
+        }
+        write(parts, provenance.PREDICATE_TYPE, predicate);
+      } else {
+        // One document says the same about all its versions: signed for all of them, or for none.
+        const predicate = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const parts = [];
+        for (const { subject } of uses) parts.push(await statementSubject(subject, { type: OPENVEX, predicate }, target, io));
+        write(parts.filter(Boolean), predicate['@context'], predicate);
+        uses.forEach((use, n) => settle(use, parts[n]));
       }
-      const statement = path.join(work, `statement-${i}.json`);
-      if (missing.length > 0) {
-        fs.writeFileSync(statement, JSON.stringify({ _type: STATEMENT, subject: missing, predicateType: predicate['@context'], predicate }));
-      }
-      for (const { document, held } of uses) Object.assign(document, held ? { sign: undefined, held } : { statement });
     } catch (err) {
       drop(plan, file, `${kind} not signed, so not attached: ${err.message}`);
     }
@@ -196,7 +234,7 @@ async function sign(plan, { work, env = process.env, fetchTool = pinnedTool }, i
   let cosign;
   let broken;
   try {
-    if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) throw new Error("the job needs 'permissions: id-token: write'");
+    if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) throw new Error(NO_IDENTITY);
     cosign = await fetchTool('cosign', home, cleanEnv(home, env), io);
   } catch (err) {
     broken = err;
@@ -234,13 +272,19 @@ async function rewritePlan(core, fn) {
   }
 }
 
+// What GitHub says about this job in its OIDC token. Undefined without `id-token: write`.
+async function jobClaims(core, env = process.env) {
+  if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) return undefined;
+  const [, claims] = (await core.getIDToken('sigstore')).split('.');
+  return JSON.parse(Buffer.from(claims, 'base64url').toString('utf8'));
+}
+
 // The repository Sigstore will name as the signer: the one that holds the
 // workflow file, which for a reusable workflow is not the one that runs it.
 // Without an OIDC identity nothing can be signed, so nothing depends on it.
-async function signerRepository(core, env = process.env) {
-  if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) return env.GITHUB_REPOSITORY;
-  const [, claims] = (await core.getIDToken('sigstore')).split('.');
-  const { job_workflow_ref: ref } = JSON.parse(Buffer.from(claims, 'base64url').toString('utf8'));
+function signerRepository(claims, env = process.env) {
+  if (!claims) return env.GITHUB_REPOSITORY;
+  const { job_workflow_ref: ref } = claims;
   const [, repository] = /^([^/]+\/[^/]+)\//.exec(ref) ?? [];
   if (!repository) throw new Error(`the job's OIDC token names no workflow (job_workflow_ref is '${ref}')`);
   return repository;
@@ -255,9 +299,11 @@ async function runPrepare({ core }) {
   }
   core.setSecret(token);
   await rewritePlan(core, async (plan, work, io) => {
+    let claims;
     let signer;
     try {
-      signer = await signerRepository(core);
+      claims = await jobClaims(core);
+      signer = signerRepository(claims);
     } catch (err) {
       // Not a mistake in the inputs: report it as on-failure says, and let the rest be attached.
       for (const [file, [{ document }]] of toSign(plan)) drop(plan, file, `${document.kind} not signed, so not attached: ${err.message}`);
@@ -265,7 +311,7 @@ async function runPrepare({ core }) {
     }
     await prepare(plan, {
       work, token, tenant: e.ATTEST_TENANT, ecosystem: e.ATTEST_ECOSYSTEM, base: e.ATTEST_URL,
-      registry: e.ATTEST_REGISTRY_URL, signer,
+      registry: e.ATTEST_REGISTRY_URL, signer, claims,
     }, io);
   });
 }
@@ -274,4 +320,4 @@ async function runSign({ core }) {
   await rewritePlan(core, (plan, work, io) => sign(plan, { work }, io));
 }
 
-module.exports = { prepare, sign, runPrepare, runSign, indexPath, signerRepository, SIGNING_CONFIG };
+module.exports = { prepare, sign, runPrepare, runSign, indexPath, jobClaims, signerRepository, SIGNING_CONFIG };

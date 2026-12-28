@@ -14,7 +14,7 @@ const { createHash } = require('node:crypto');
 const { run: planRun, plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
 const { fetchTool, TOOLS } = require('./attest/tools.js');
-const { prepare, sign, runPrepare, indexPath, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
+const { prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
 const SECRET = 'publish-token-1f9c';
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -171,10 +171,10 @@ function signing({ entries = {}, rows = {}, bundles = {}, put = {}, probe = 400,
   return {
     calls,
     runs: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []),
-    async all(root, inputs = {}, { ecosystem = 'npm', identity = env } = {}) {
+    async all(root, inputs = {}, { ecosystem = 'npm', identity = env, claims } = {}) {
       const p = await planned(root, { ...VEX_ONLY, signVex: 'true', ecosystem, ...inputs });
       const plan = { subjects: p.subjects, problems: p.problems };
-      await prepare(plan, { ...target, ecosystem, work, registry: `https://registry/${ecosystem}/`, signer: 'acme/app' }, io);
+      await prepare(plan, { ...target, ecosystem, work, registry: `https://registry/${ecosystem}/`, signer: 'acme/app', claims }, io);
       const requests = calls.length;
       await sign(plan, { work, env: identity, fetchTool: async () => program }, io);
       assert.equal(calls.length, requests, 'the signing step made a request');
@@ -210,6 +210,33 @@ function fakeCargo(root, crates) {
 }
 const ONE = { name: 'acme-one', version: '0.1.0', dir: 'one' };
 const TWO = { name: 'acme_two', version: '0.2.0', dir: 'two' };
+
+// What GitHub's OIDC token says about a job of acme/app that calls a shared workflow.
+const CLAIMS = {
+  repository: 'acme/app', repository_id: '1', repository_owner_id: '2', ref: 'refs/heads/main', sha: 'f'.repeat(40),
+  workflow_ref: 'acme/app/.github/workflows/release.yml@refs/heads/main', job_workflow_ref: 'acme/shared/.github/workflows/build.yml@refs/tags/v1',
+  event_name: 'push', runner_environment: 'self-hosted', run_id: '7', run_attempt: '2',
+};
+// Two crates published by this job, from planning to attaching. `served`: the
+// bytes the registry has instead of the job's own, or null for no such crate.
+async function provenance({ files = { 'pkg/tmp-crate/acme-one-0.1.0.crate': 'one', 'pkg/tmp-crate/acme_two-0.2.0.crate': 'two' }, served = {}, ...options } = {}) {
+  const root = sandbox();
+  const { ws, env } = fakeCargo(root, [ONE, TWO]);
+  for (const [name, bytes] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(ws, name)), { recursive: true });
+    fs.writeFileSync(path.join(ws, name), bytes);
+  }
+  const entry = (vers, bytes) => ({ vers, cksum: sha256(bytes), yanked: false });
+  const { one = 'one', two = 'two' } = served;
+  const s = signing({
+    entries: { '/cargo/ac/me/acme-one': JSON.stringify(entry('0.1.0', one)), ...(two !== null && { '/cargo/ac/me/acme_two': JSON.stringify(entry('0.2.0', two)) }) },
+    ...options,
+  });
+  const claims = 'claims' in options ? options.claims : CLAIMS;
+  const inputs = { vexFiles: '', signVex: 'false', packages: 'acme-one acme_two', signProvenanceFiles: 'pkg' };
+  const r = await withEnv(env, () => s.all(ws, inputs, { ecosystem: 'cargo', claims }));
+  return { s, r };
+}
 
 const cases = {
   async 'an npm SBOM is planned under the full scoped name, the same bytes for the same commit'() {
@@ -871,9 +898,10 @@ const cases = {
   async 'the signer is the repository that holds the workflow, also a reusable one'() {
     const token = (claims) => ({ getIDToken: async () => `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s` });
     const env = { GITHUB_REPOSITORY: 'acme/app', ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc' };
-    assert.equal(await signerRepository(token({ repository: 'acme/app', job_workflow_ref: 'acme/shared/.github/workflows/vex.yml@refs/heads/main' }), env), 'acme/shared');
-    await assert.rejects(signerRepository(token({}), env), /names no workflow/);
-    assert.equal(await signerRepository({}, { GITHUB_REPOSITORY: 'acme/app' }), 'acme/app');
+    const signer = async (core, vars) => signerRepository(await jobClaims(core, vars), vars);
+    assert.equal(await signer(token({ repository: 'acme/app', job_workflow_ref: 'acme/shared/.github/workflows/vex.yml@refs/heads/main' }), env), 'acme/shared');
+    await assert.rejects(signer(token({}), env), /names no workflow/);
+    assert.equal(await signer({}, { GITHUB_REPOSITORY: 'acme/app' }), 'acme/app');
   },
 
   async 'the lookup step goes by the signer in the OIDC token, and without one still leaves the rest to attach'() {
@@ -917,8 +945,99 @@ const cases = {
     await assert.rejects(prepare(plan, { tenant: 'acme', ecosystem: 'npm', registry: 'http://npm.example' }, {}), /registry-url must start with https/);
   },
 
+  async 'provenance: one signature for every crate, about the files this job published'() {
+    const { s, r } = await provenance();
+    assert.deepEqual(r.problems, []);
+    assert.deepEqual(r.done, ['acme-one@0.1.0', 'acme_two@0.2.0'].map((v) => `provenance of ${v} attached, signed by ${SIGNER}`));
+    assert.equal(s.runs().length, 1);
+    assertNoToken(s.runs()[0]);
+    const [[, one], [, two]] = s.puts();
+    assert.deepEqual(one, two);
+    const { _type, subject, predicateType, predicate } = statementIn(one);
+    assert.deepEqual([_type, predicateType], ['https://in-toto.io/Statement/v1', 'https://slsa.dev/provenance/v1']);
+    assert.deepEqual(subject, [
+      { name: 'pkg:cargo/acme-one@0.1.0', digest: { sha256: sha256('one') } }, { name: 'pkg:cargo/acme_two@0.2.0', digest: { sha256: sha256('two') } },
+    ]);
+    // As actions/attest-build-provenance writes it.
+    assert.deepEqual(predicate, {
+      buildDefinition: {
+        buildType: 'https://actions.github.io/buildtypes/workflow/v1',
+        externalParameters: { workflow: { ref: 'refs/heads/main', repository: 'https://github.com/acme/app', path: '.github/workflows/release.yml' } },
+        internalParameters: { github: { event_name: 'push', repository_id: '1', repository_owner_id: '2', runner_environment: 'self-hosted' } },
+        resolvedDependencies: [{ uri: 'git+https://github.com/acme/app@refs/heads/main', digest: { gitCommit: 'f'.repeat(40) } }],
+      },
+      runDetails: {
+        builder: { id: 'https://github.com/acme/shared/.github/workflows/build.yml@refs/tags/v1' },
+        metadata: { invocationId: 'https://github.com/acme/app/actions/runs/7/attempts/2' },
+      },
+    });
+  },
+
+  async 'provenance: a crate whose bytes the registry does not serve is left out, and the rest is signed'() {
+    for (const [options, reason] of [
+      [{ served: { two: 'something else' } }, /provenance of acme_two@0\.2\.0 not signed.*serves other bytes/],
+      [{ served: { two: null } }, /provenance of acme_two@0\.2\.0 not signed.*answered 404/],
+      [{ files: { 'pkg/tmp-crate/acme-one-0.1.0.crate': 'one' } }, /no provenance of acme_two@0\.2\.0: .*holds no acme_two-0\.2\.0\.crate/],
+      [{ files: { 'pkg/tmp-crate/acme-one-0.1.0.crate': 'one', 'pkg/tmp-crate/acme_two-0.2.0.crate': 'two', 'pkg/acme_two-0.2.0.crate': 'old' } }, /holds different files called acme_two/],
+    ]) {
+      const { s, r } = await provenance(options);
+      assert.deepEqual([r.done.length, r.problems.length, s.runs().length, s.puts().length], [1, 1, 1, 1], String(reason));
+      assert.match(r.problems[0], reason);
+      assert.deepEqual(statementIn(s.puts()[0][1]).subject.map((x) => x.name), ['pkg:cargo/acme-one@0.1.0']);
+    }
+  },
+
+  async 'provenance: a version that has some from this repository is not signed for again'() {
+    const at = '/t/acme/attestations/cargo/acme-one/0.1.0';
+    const row = (over = {}) => ({ indexed: true, verification: 'verified', predicateType: 'https://slsa.dev/provenance/v1', verifiedIdentity: SIGNER, attestationDigest: 'd1', subjectDigest: sha256('one'), ...over });
+    const run = async (list) => {
+      const { s, r } = await provenance({ rows: { [at]: list } });
+      return [s.puts().map(([, b]) => statementIn(b).subject.length), r.done.length, r.problems.join()];
+    };
+    assert.deepEqual(await run([row()]), [[1], 2, '']);
+    for (const other of [{ subjectDigest: sha256('two') }, { predicateType: 'https://openvex.dev/ns/v0.2.0' }, { verifiedIdentity: 'https://github.com/else/app/.github/workflows/x.yml@refs/heads/main' }]) {
+      assert.deepEqual(await run([row(other)]), [[2, 2], 2, ''], JSON.stringify(other));
+    }
+    const [sent, done, problem] = await run([row({ verification: 'failed', verificationReason: 'no key', claimedIdentity: SIGNER })]);
+    assert.deepEqual([sent, done], [[1], 1]);
+    assert.match(problem, /could not verify the signature \(no key\)\. Another would likely fare no better$/);
+  },
+
+  async 'provenance: without an identity, or a signature, nothing is sent'() {
+    for (const [options, reason] of [
+      [{ claims: undefined }, /^provenance not signed, so not attached: the job needs 'permissions: id-token: write'$/],
+      [{ cosignFails: true }, /^provenance not signed, so not attached: cosign failed: fulcio said no$/],
+    ]) {
+      const { s, r } = await provenance(options);
+      assert.deepEqual([r.done, s.puts(), r.problems.length], [[], [], 1]);
+      assert.match(r.problems[0], reason);
+    }
+  },
+
+  async 'provenance of an npm package names its tarball by both digests, beside its SBOM and VEX'() {
+    const sha512 = createHash('sha512').update('tarball').digest();
+    const s = signing({ entries: { '/npm/@acme%2Fui': { versions: { '1.2.0': { dist: { integrity: `sha512-${sha512.toString('base64')}` } } } } } });
+    const root = write(sandbox(), { 'package.json': UI, 'own.json': UI_BOM, 'vex/a.openvex.json': vexDoc() });
+    fs.writeFileSync(path.join(root, 'acme-ui-1.2.0.tgz'), 'tarball');
+    const r = await s.all(root, { sbom: 'true', sbomFile: 'own.json', signProvenanceFiles: 'acme-ui-1.2.0.tgz' }, { claims: CLAIMS });
+    assert.deepEqual([r.problems, r.done.length, s.runs().length], [[], 3, 2]);
+    const [, [, bundle]] = s.puts();
+    assert.deepEqual(statementIn(bundle).subject, [{ name: 'pkg:npm/%40acme/ui@1.2.0', digest: { sha512: sha512.toString('hex'), sha256: sha256('tarball') } }]);
+  },
+
+  async 'provenance: inputs that contradict each other are refused'() {
+    const root = write(sandbox(), { 'package.json': UI });
+    for (const [inputs, reason] of [
+      [{ signProvenanceFiles: 'x', provenanceBundle: 'b' }, /set one of them/],
+      [{ signProvenanceFiles: 'x', sbomFiles: 's' }, /remove sign-provenance-files/],
+      [{ sbom: 'false', signProvenanceFiles: ' \n' }, /nothing to attach/],
+    ]) await assert.rejects(planned(root, inputs), (err) => err instanceof ConfigError && reason.test(err.message));
+    const { problems, subjects } = await planned(root, { sbom: 'false', signProvenanceFiles: 'gone' });
+    assert.deepEqual([problems, subjects[0].documents], [['no provenance: sign-provenance-files gone does not exist'], []]);
+  },
+
   'the signing step blanks the token the root action exports'() {
-    const [, step] = fs.readFileSync(path.join(__dirname, 'attest/action.yml'), 'utf8').split('- name: Sign the VEX documents');
+    const [, step] = fs.readFileSync(path.join(__dirname, 'attest/action.yml'), 'utf8').split('- name: Sign the documents');
     assert.match(step.split('- name:')[0], /ARTIFY_TOKEN: ''/);
     assert.ok(!step.split('- name:')[0].includes('inputs.token'));
   },
