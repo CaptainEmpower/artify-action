@@ -115,7 +115,7 @@ runs:
     # nothing reaches the environment until the export step below, so in
     # exchange mode the JWT is never exported.
     - id: token
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       with:
         script: |
           const token = await core.getIDToken(${{ toJSON(inputs.audience) }});
@@ -127,7 +127,7 @@ runs:
     - name: Exchange OIDC token for an opaque registry token
       if: inputs.token-mode == 'exchange'
       id: exchange
-      uses: actions/github-script@v7
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         EXCHANGE_URL: ${{ inputs.exchange-url }}
         REGISTRY_URL: ${{ inputs.registry-url }}
