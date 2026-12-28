@@ -17,6 +17,7 @@ const { fetchTool, TOOLS } = require('./attest/tools.js');
 const { prepare, sign, runPrepare, indexPath, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
 const SECRET = 'publish-token-1f9c';
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const sandbox = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'attest-test-')));
 const write = (root, files) => {
   for (const [name, content] of Object.entries(files)) {
@@ -837,11 +838,23 @@ const cases = {
     const [signatures, done, problem] = await run(Array(99).fill(user), { 'vex/a.openvex.json': doc, 'vex/b.openvex.json': { ...doc, version: 2 } });
     assert.deepEqual([signatures, done], [1, 2]);
     assert.match(problem, /b\.openvex\.json not signed.*has 99 attestations, and this run adds 1 more/);
-    // An SBOM of the same run takes a place too.
-    const plan = { subjects: [{ name: '@acme/ui', version: '1.1.0', documents: [{ kind: 'SBOM', file: 's' }, { kind: 'VEX', file: path.join(write(sandbox(), { 'd.json': doc }), 'd.json'), sign: true }] }], problems: [] };
-    const answer = (url) => (url.includes('attestations') ? { attestations: Array(99).fill(user) } : { versions: { '1.1.0': { dist: { integrity: `sha512-${Buffer.alloc(64, 2).toString('base64')}` } } } });
-    await prepare(plan, { work: sandbox(), tenant: 'acme', ecosystem: 'npm', token: SECRET, signer: 'acme/app' }, { fetch: async (url) => new Response(JSON.stringify(answer(url))) });
-    assert.match(plan.problems.join(), /this run adds 1 more/);
+    // One that the store has, signed, takes no place beside its own row.
+    const both = { 'vex/a.openvex.json': doc, 'vex/b.openvex.json': { ...doc, version: 2 } };
+    assert.deepEqual(await run([...Array(98).fill(user), held], both), [2, 4, '']);
+    // An unsigned copy does: the signed one is another document to the store.
+    const unsigned = { ...user, attestationDigest: sha256(JSON.stringify(doc)) };
+    assert.match((await run([...Array(98).fill(user), unsigned], both))[2], /b\.openvex\.json not signed.*this run adds 1 more/);
+    // An SBOM of the same run takes a place too, unless the store has it from an earlier one.
+    const dir = write(sandbox(), { 'sbom.json': UI_BOM, 'd.json': doc });
+    const besideSbom = async (row) => {
+      const plan = { subjects: [{ name: '@acme/ui', version: '1.1.0', documents: [{ kind: 'SBOM', file: path.join(dir, 'sbom.json') }, { kind: 'VEX', file: path.join(dir, 'd.json'), sign: true }] }], problems: [] };
+      const answer = (url) => (url.includes('attestations') ? { attestations: [...Array(98).fill(user), row] } : { versions: { '1.1.0': { dist: { integrity: `sha512-${Buffer.alloc(64, 2).toString('base64')}` } } } });
+      const fetch = async (url, init) => new Response(JSON.stringify(answer(url)), { status: init.method === 'PUT' ? 400 : 200 });
+      await prepare(plan, { work: sandbox(), tenant: 'acme', ecosystem: 'npm', token: SECRET, signer: 'acme/app' }, { fetch });
+      return plan.problems.join();
+    };
+    assert.match(await besideSbom(user), /has 99 attestations, and this run adds 1 more/);
+    assert.equal(await besideSbom({ ...user, attestationDigest: sha256(fs.readFileSync(path.join(dir, 'sbom.json'))) }), '');
   },
 
   async 'one document that cannot be signed does not stop another'() {
