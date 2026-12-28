@@ -846,15 +846,18 @@ const cases = {
     assert.match((await run([...Array(98).fill(user), unsigned], both))[2], /b\.openvex\.json not signed.*this run adds 1 more/);
     // An SBOM of the same run takes a place too, unless the store has it from an earlier one.
     const dir = write(sandbox(), { 'sbom.json': UI_BOM, 'd.json': doc });
-    const besideSbom = async (row) => {
-      const plan = { subjects: [{ name: '@acme/ui', version: '1.1.0', documents: [{ kind: 'SBOM', file: path.join(dir, 'sbom.json') }, { kind: 'VEX', file: path.join(dir, 'd.json'), sign: true }] }], problems: [] };
-      const answer = (url) => (url.includes('attestations') ? { attestations: [...Array(98).fill(user), row] } : { versions: { '1.1.0': { dist: { integrity: `sha512-${Buffer.alloc(64, 2).toString('base64')}` } } } });
+    const besideSbom = async (row, sbom = 'sbom.json', others = 98) => {
+      const plan = { subjects: [{ name: '@acme/ui', version: '1.1.0', documents: [{ kind: 'SBOM', file: path.join(dir, sbom) }, { kind: 'VEX', file: path.join(dir, 'd.json'), sign: true }] }], problems: [] };
+      const answer = (url) => (url.includes('attestations') ? { attestations: [...Array(others).fill(user), row] } : { versions: { '1.1.0': { dist: { integrity: `sha512-${Buffer.alloc(64, 2).toString('base64')}` } } } });
       const fetch = async (url, init) => new Response(JSON.stringify(answer(url)), { status: init.method === 'PUT' ? 400 : 200 });
       await prepare(plan, { work: sandbox(), tenant: 'acme', ecosystem: 'npm', token: SECRET, signer: 'acme/app' }, { fetch });
       return plan.problems.join();
     };
     assert.match(await besideSbom(user), /has 99 attestations, and this run adds 1 more/);
     assert.equal(await besideSbom({ ...user, attestationDigest: sha256(fs.readFileSync(path.join(dir, 'sbom.json'))) }), '');
+    // It is read only when the limit is near: here, a file that is not there.
+    assert.equal(await besideSbom(user, 'gone.json', 97), '');
+    assert.match(await besideSbom(user, 'gone.json', 98), /ENOENT/);
   },
 
   async 'one document that cannot be signed does not stop another'() {
