@@ -16,6 +16,7 @@ const { execFileSync } = require('node:child_process');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const vex = require('./vex.js');
 const { readSboms } = require('./sbom-files.js');
+const { archives, assertCheckout } = require('./provenance.js');
 
 class ConfigError extends Error {}
 
@@ -317,8 +318,8 @@ function checkedDocument(file, workspace, input) {
 }
 
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
-async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
-  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', provenanceBundle, vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
+async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
+  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
       ? "this action attests npm and cargo packages; attach to an agent package with `artify-cli attestation attach`"
@@ -330,20 +331,22 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
   if (onFailure !== 'warn' && onFailure !== 'fail') throw new ConfigError(`on-failure must be 'warn' or 'fail' (got '${onFailure}')`);
   if (sbom === 'false' && sbomFile) throw new ConfigError("sbom-file is set, but sbom is 'false'");
   const wantsVex = vexFiles.trim() !== '';
+  const wantsProvenance = signProvenanceFiles.trim() !== '';
+  if (wantsProvenance && provenanceBundle) throw new ConfigError('sign-provenance-files signs what provenance-bundle has signed already; set one of them');
   if (signVex !== 'true' && signVex !== 'false') throw new ConfigError(`sign-vex must be 'true' or 'false' (got '${signVex}')`);
   if (signVex === 'true' && !wantsVex) throw new ConfigError("sign-vex is 'true', but vex-files is empty");
   if (readBack !== 'true' && readBack !== 'false') throw new ConfigError(`read-back must be 'true' or 'false' (got '${readBack}')`);
   // SBOMs of versions already published: each says which one it is about.
   const sbomsOnly = sbomFiles.trim() !== '';
   if (sbomsOnly) {
-    const other = Object.entries({ 'sbom: false': sbom === 'false', 'sbom-file': sbomFile, packages: packages.trim(), 'provenance-bundle': provenanceBundle, 'vex-files': wantsVex })
+    const other = Object.entries({ 'sbom: false': sbom === 'false', 'sbom-file': sbomFile, packages: packages.trim(), 'provenance-bundle': provenanceBundle, 'sign-provenance-files': wantsProvenance, 'vex-files': wantsVex })
       .filter(([, set]) => set).map(([name]) => name);
     if (other.length > 0) throw new ConfigError(`sbom-files goes alone, to the version each document names; remove ${other.join(', ')}`);
   }
   // VEX alone is about versions already published: the documents say which.
-  const vexOnly = sbom === 'false' && !provenanceBundle && wantsVex;
-  if (sbom === 'false' && !provenanceBundle && !wantsVex) {
-    throw new ConfigError("nothing to attach: sbom is 'false', and provenance-bundle and vex-files are empty");
+  const vexOnly = sbom === 'false' && !provenanceBundle && !wantsProvenance && wantsVex;
+  if (sbom === 'false' && !provenanceBundle && !wantsProvenance && !wantsVex) {
+    throw new ConfigError("nothing to attach: sbom is 'false', and provenance-bundle, sign-provenance-files and vex-files are empty");
   }
   const wanted = packages.split(/[\s,]+/).filter(Boolean);
   if (ecosystem === 'npm' && wanted.length > 0) {
@@ -400,6 +403,19 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
     await attempt('no provenance', () => {
       const file = checkedDocument(provenanceBundle, realWorkspace, 'provenance-bundle');
       for (const s of subjects) s.documents.push({ kind: 'provenance', file, signed: true });
+    });
+  }
+  if (wantsProvenance) {
+    await attempt('no provenance', async () => {
+      assertCheckout(dir, commit, work);
+      const built = archives(signProvenanceFiles, realWorkspace, ecosystem);
+      for (const s of subjects) {
+        // One file for all: they get one signature.
+        await attempt(`no provenance of ${s.name}@${s.version}`, () => {
+          s.documents.push({ kind: 'provenance', file: path.join(work, 'provenance.json'), sign: true, built: built.digests(s) });
+        });
+      }
+      problems.push(...built.faults());
     });
   }
   if (wantsVex) {
@@ -462,6 +478,7 @@ async function run({ core }) {
       sbomFile: e.ATTEST_SBOM_FILE || '',
       sbomFiles: e.ATTEST_SBOM_FILES || '',
       provenanceBundle: e.ATTEST_PROVENANCE_BUNDLE || '',
+      signProvenanceFiles: e.ATTEST_SIGN_PROVENANCE_FILES || '',
       vexFiles: e.ATTEST_VEX_FILES || '',
       signVex: e.ATTEST_SIGN_VEX || 'false',
       readBack: e.ATTEST_READ_BACK || 'false',
@@ -469,6 +486,7 @@ async function run({ core }) {
     }, {
       temp: e.RUNNER_TEMP,
       workspace: e.GITHUB_WORKSPACE,
+      commit: e.GITHUB_SHA,
       io: { log: (line) => core.warning(line) },
       log: (line) => core.info(line),
       warn: (line) => core.warning(line),

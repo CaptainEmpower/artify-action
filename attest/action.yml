@@ -14,7 +14,7 @@ inputs:
   token:
     description: >-
       Credential with packages:write or attestations:write (and packages:read
-      for sign-vex), e.g. the `token` output of the
+      for sign-vex and sign-provenance-files), e.g. the `token` output of the
       artify-action step. Empty uses the ARTIFY_TOKEN that step exports.
     required: false
     default: ''
@@ -43,7 +43,8 @@ inputs:
       already published: one file, or directory of *.cdx.json files, per line,
       relative to the workspace. Each goes to the version its own
       metadata.component names, so nothing has to be checked out. Goes alone:
-      not with sbom: false, sbom-file, packages, provenance-bundle or vex-files.
+      not with sbom: false, sbom-file, packages, provenance-bundle,
+      sign-provenance-files or vex-files.
     required: false
     default: ''
   provenance-bundle:
@@ -53,12 +54,24 @@ inputs:
       verified its signature. Empty attaches none.
     required: false
     default: ''
+  sign-provenance-files:
+    description: >-
+      Sign build provenance (SLSA v1) of the files this job built and published,
+      through public Sigstore with its GitHub identity, and attach it: one .crate
+      or .tgz file, or directory of them such as target/package, per line,
+      relative to the workspace. Works in a private repository without GitHub
+      Enterprise Cloud. PERMANENT AND PUBLIC, also for a private repository: see
+      sign-vex for what Sigstore publishes. One signature covers every package of
+      the step. The checkout must be at the run's own commit. Not with provenance-bundle. Needs `permissions: id-token: write`.
+      Empty signs none.
+    required: false
+    default: ''
   vex-files:
     description: >-
       Attach these OpenVEX 0.2.0 documents: one file, or directory of
       *.openvex.json files, per line, relative to the workspace. Beside an SBOM
       or provenance, only the documents that name the version just published are
-      attached, and only to it. Alone (sbom: false, no provenance-bundle), each
+      attached, and only to it. Alone (sbom: false, no provenance), each
       goes to every published version it names. Empty attaches none.
     required: false
     default: ''
@@ -67,7 +80,8 @@ inputs:
       'true': sign the vex-files through public Sigstore with this job's GitHub
       identity, so Artify names this workflow as their signer. PERMANENT AND
       PUBLIC, also for a private repository: the repository's name, owner and
-      visibility, the workflow, branch, commit and run. The documents and the
+      visibility, the workflow, branch, commit and run, the event, the runner's
+      type, and the deployment environment's name if the job has one. The documents and the
       packages' names are sent to Sigstore too, which publishes only their
       hashes; see the README. 'false' (default): attach them unsigned. Needs
       `permissions: id-token: write`.
@@ -75,7 +89,7 @@ inputs:
     default: 'false'
   registry-url:
     description: >-
-      sign-vex only: the registry that serves the packages, asked for their
+      sign-vex and sign-provenance-files only: the registry that serves the packages, asked for their
       digests. Empty uses https://<ecosystem>.artify.monster/t/<tenant>.
     required: false
     default: ''
@@ -136,6 +150,7 @@ runs:
         ATTEST_SBOM_FILE: ${{ inputs.sbom-file }}
         ATTEST_SBOM_FILES: ${{ inputs.sbom-files }}
         ATTEST_PROVENANCE_BUNDLE: ${{ inputs.provenance-bundle }}
+        ATTEST_SIGN_PROVENANCE_FILES: ${{ inputs.sign-provenance-files }}
         ATTEST_VEX_FILES: ${{ inputs.vex-files }}
         ATTEST_SIGN_VEX: ${{ inputs.sign-vex }}
         ATTEST_READ_BACK: ${{ inputs.read-back }}
@@ -147,8 +162,8 @@ runs:
           await run({ core });
 
     # Holds the token; runs no other program. Writes what is to be signed.
-    - name: Look up the versions the VEX documents name
-      if: ${{ inputs.sign-vex == 'true' && inputs.dry-run != 'true' }}
+    - name: Look up the versions to sign for
+      if: ${{ (inputs.sign-vex == 'true' || inputs.sign-provenance-files != '') && inputs.dry-run != 'true' }}
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
         ACTION_PATH: ${{ steps.path.outputs.action_path }}
@@ -165,8 +180,8 @@ runs:
 
     # Runs cosign, with the job's OIDC identity. Not with the token: the root
     # action exports it to the whole job, so it is blanked here.
-    - name: Sign the VEX documents
-      if: ${{ inputs.sign-vex == 'true' && inputs.dry-run != 'true' }}
+    - name: Sign the documents
+      if: ${{ (inputs.sign-vex == 'true' || inputs.sign-provenance-files != '') && inputs.dry-run != 'true' }}
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
         ACTION_PATH: ${{ steps.path.outputs.action_path }}

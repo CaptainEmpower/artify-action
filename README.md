@@ -284,9 +284,10 @@ one step per package in a monorepo.
 | `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
 | `sbom-files` | — | Attach SBOMs made elsewhere to versions already published (see below) |
 | `provenance-bundle` | — | Attach a Sigstore bundle (see below) |
+| `sign-provenance-files` | — | The published files: signs provenance for them, publicly and permanently, and attaches it (see below) |
 | `vex-files` | — | Attach OpenVEX documents: one file or directory per line (see below) |
 | `sign-vex` | `false` | `true` signs the `vex-files`, publicly and permanently (see below) |
-| `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex` only: where to look up the packages' digests |
+| `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex` and `sign-provenance-files` only: where to look up the packages' digests |
 | `read-back` | `false` | `true` also requires each document in the store's own list afterwards. The token needs `packages:read` too |
 | `dry-run` | `false` | `true` only checks: signs and attaches nothing, and needs no token (see below) |
 | `on-failure` | `warn` | `fail` fails the step when something is not attached |
@@ -341,12 +342,65 @@ names, so no package has to be checked out:
 Every file is checked first. If one is not such a document, is over 25 MiB, names
 no exact version, or names the same version as another, none is attached. An empty
 directory is a problem too. This input goes alone: not with `packages`,
-`provenance-bundle` or `vex-files`.
+`provenance-bundle`, `sign-provenance-files` or `vex-files`.
 
 ### Build provenance (opt-in)
 
+Provenance says which repository, commit, workflow and run built a package. There
+are two ways to sign it; each needs `id-token: write`:
+
+| | `sign-provenance-files` | `provenance-bundle` |
+| --- | --- | --- |
+| Signs with | public Sigstore, in this step | GitHub, in `actions/attest-build-provenance` before it |
+| Private repository | works on every plan, and **publishes its name** | needs GitHub Enterprise Cloud, and stays private |
+
+#### Sign with public Sigstore
+
+> **This is public and permanent, also for a private repository.** What Sigstore
+> gets and publishes is the same as for [signed VEX documents](#sign-them-opt-in):
+> it publishes the repository's name, owner and visibility, the workflow, branch,
+> commit and run, the event, the runner's type, and the name of the job's
+> deployment environment if it has one. It is sent the packages' names and
+> versions too, and publishes only hashes of those.
+
+Name the files that this job built and published, in the job that did so:
+
+```yaml
+  - run: cargo publish --registry artify -p acme-core -p acme-cli
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: cargo
+      tenant: acme
+      packages: acme-core acme-cli
+      sign-provenance-files: target/package
+```
+
+- List a file, or a directory, per line. For cargo, `target/package` is enough:
+  the step also looks in its `tmp-crate`, where recent versions of `cargo publish`
+  leave the files. For npm, name the tarball that you packed and published. The
+  names must be those that `cargo` and `npm pack` give, such as `acme-ui-1.2.0.tgz`.
+- **It signs only what it has.** A version is signed for when the registry serves
+  exactly the bytes of the job's file. A package for which that fails is reported
+  as `on-failure` says, and the others are still signed.
+- **One signature for all packages of the step**, so one public log entry.
+- **Running it again signs nothing new** for a version that already has verified
+  provenance from a workflow of the same repository.
+  Provenance that Artify could not verify does not count, so another is signed.
+- **The checkout must be at the run's own commit**, because the statement names
+  that one. If the job checked out another, or the package is in a git submodule,
+  nothing is signed.
+- Do not use it for versions published earlier or elsewhere: the statement would
+  say that this run built them.
+- **It cannot release a version that a publish rule holds**, such as a signature
+  policy that asks for this provenance: the registry does not list the version
+  yet, so there is nothing to compare the file with. Use `provenance-bundle` there.
+- The token needs `packages:read` too. The step reaches the same hosts, and runs on
+  the same systems, as for signing VEX documents.
+
+#### Sign with GitHub
+
 Sign the published bytes with `actions/attest-build-provenance` and pass the
-bundle. It is off by default for two reasons:
+bundle. Know this first:
 
 - GitHub offers artifact attestations in private and internal repositories only
   on GitHub Enterprise Cloud. Public repositories have them on every current plan.
@@ -443,7 +497,7 @@ on:
 You can also set `vex-files` on the step after publishing, beside its SBOM or
 provenance. It then attaches only the documents that name the version just
 published, and only to that version. With `sbom: 'false'` and no
-`provenance-bundle` it works as above, whatever is in the checkout.
+provenance it works as above, whatever is in the checkout.
 
 - **It never writes a statement**, and never carries one over to a new version.
   When it generates or is given an SBOM, it warns if the new version still
@@ -490,7 +544,10 @@ works in a private repository without GitHub Enterprise Cloud.
 
 > **This is public and permanent, also for a private repository.** Sigstore's
 > logs publish the certificate: the repository's name, owner and visibility, the
-> workflow, branch, commit and the run's URL.
+> workflow, branch, commit and the run's URL, the event, the runner's type, and the
+> name of the job's deployment environment if it has one. The
+> [full list](https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md) also has
+> numeric ids and the subject of the job's OIDC token.
 >
 > **The whole document is also sent to Sigstore** (`rekor.sigstore.dev`), with the
 > names, versions and digests of the packages. The log publishes only hashes of
