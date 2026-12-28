@@ -15,7 +15,7 @@
 // GET: the registry's entry for @acme/ui, and a store in which version 1.2.0
 // already has the VEX document of testdata/attest/vex, signed by a workflow of
 // this repository, so sign-vex has nothing to sign for it. Version 1.1.0 has
-// none. Not logged.
+// what was PUT. Not logged.
 'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
@@ -45,6 +45,7 @@ function exchange(req, res, body) {
 
 let attaches = 0;
 const held = new Set();
+const rows = {};
 function attach(req, res, body) {
   // sign-vex asks this way whether an attachment would be taken. Not logged.
   if (body === '') return answer(res, 400, { error: 'invalid_document' });
@@ -57,6 +58,7 @@ function attach(req, res, body) {
     const key = `${req.url} ${createHash('sha256').update(body).digest('hex')}`;
     if (held.has(key)) return 200;
     held.add(key);
+    (rows[req.url] ??= []).push({ indexed: true, verification: 'unverified', attestationDigest: key.split(' ')[1] });
     return 201;
   })();
   append(JSON.stringify({
@@ -89,7 +91,7 @@ function lookUp(req, res) {
       verifiedIdentity: `https://github.com/${process.env.GITHUB_REPOSITORY}/.github/workflows/vex.yml@refs/heads/main`,
     }] });
   }
-  if (req.url === VERSION.replace('1.2.0', '1.1.0')) return answer(res, 200, { attestations: [] });
+  if (req.url === VERSION.replace('1.2.0', '1.1.0')) return answer(res, 200, { attestations: rows[req.url] ?? [] });
   if (req.url === `${VERSION}/held`) {
     const predicate = JSON.parse(fs.readFileSync(path.join(__dirname, 'attest/vex/ms.openvex.json'), 'utf8'));
     const payload = Buffer.from(JSON.stringify({ predicate })).toString('base64');

@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const http = require('node:http');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { run: planRun, plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
 const { fetchTool, TOOLS } = require('./attest/tools.js');
@@ -200,7 +201,7 @@ function fakeCargo(root, crates) {
   const cargoCrates = crates.map((c) => ({
     dir: path.join(root, 'ws', c.dir),
     bom: {
-      bomFormat: 'CycloneDX', specVersion: '1.6', metadata: { component: { name: c.name, 'bom-ref': `path+file://${root}/ws/${c.dir}#${c.version}` } },
+      bomFormat: 'CycloneDX', specVersion: '1.6', metadata: { component: { name: c.bomName ?? c.name, version: c.version, 'bom-ref': `path+file://${root}/ws/${c.dir}#${c.version}` } },
       components: [{ name: 'itoa', purl: 'pkg:cargo/itoa@1.0.0' }],
     },
   }));
@@ -306,6 +307,9 @@ const cases = {
       [{ sbom: 'false' }, /nothing to attach/],
       [{ signVex: 'yes', vexFiles: 'v' }, /sign-vex must be/],
       [{ signVex: 'true' }, /vex-files is empty/],
+      [{ readBack: 'yes' }, /read-back must be/],
+      [{ sbomFiles: 's', sbom: 'false', packages: 'a', vexFiles: 'v' }, /remove sbom: false, packages, vex-files/],
+      [{ sbomFiles: 's', sbomFile: 'x', provenanceBundle: 'b' }, /remove sbom-file, provenance-bundle/],
       [{ packages: 'a' }, /packages is for cargo/],
       [{ workingDirectory: 'gone' }, /does not exist/],
       [{ ecosystem: 'cargo' }, /no Cargo\.toml/],
@@ -586,6 +590,88 @@ const cases = {
     assert.deepEqual(r.done, ['SBOM of @acme/ui@1.2.0 attached']);
     const missing = await attachAll(onePlan(), TARGET, store([{ status: 404, body: { error: 'not_found', message: 'none' } }]).io);
     assert.match(missing.problems[0], /404: not_found: none.*after the publish step/);
+  },
+
+  async 'a generated SBOM about another crate is not attached'() {
+    const cargo = fakeCargo(sandbox(), [{ ...ONE, bomName: 'other' }]);
+    const r = await withEnv(cargo.env, () => planned(cargo.ws, { ecosystem: 'cargo', packages: 'acme-one' }, cargo));
+    assert.match(r.problems[0], /SBOM of acme-one@0\.1\.0 says it is about other@0\.1\.0/);
+    assert.deepEqual(r.subjects[0].documents, []);
+  },
+
+  async 'sbom-files go to the version each one names, with nothing checked out, or not at all'() {
+    const sbom = (component, over = {}) => ({ bomFormat: 'CycloneDX', specVersion: '1.5', metadata: { component }, components: [], ...over });
+    const root = write(sandbox(), {
+      'ok/b.cdx.json': sbom({ name: 'acme_two', version: '0.2.0+b', purl: 'pkg:cargo/acme_two@0.2.0%2Bb?download_url=file://.' }),
+      'ok/a.cdx.json': sbom({ name: 'acme-one', version: '0.1.0' }),
+      'ok/notes.txt': 'x',
+      'ui.json': sbom({ group: '@acme', name: 'ui', version: '1.2.0' }),
+    });
+    const go = (sbomFiles, ecosystem = 'cargo') => planned(root, { ecosystem, sbomFiles });
+    const named = (r) => r.subjects.map((s) => [s.name, s.version, s.documents.map((d) => d.kind).join()]);
+    const r = await go('ok\nok/a.cdx.json');
+    assert.deepEqual(r.problems, []);
+    assert.deepEqual(named(r), [['acme-one', '0.1.0', 'SBOM'], ['acme_two', '0.2.0+b', 'SBOM']]);
+    assert.deepEqual(named(await go('ui.json', 'npm')), [['@acme/ui', '1.2.0', 'SBOM']]);
+
+    const one = { name: 'acme-one', version: '0.1.0' };
+    const table = [
+      ['not json', /not a JSON document/],
+      [sbom(one, { bomFormat: 'x' }), /not a CycloneDX/], [sbom(one, { specVersion: '1.7' }), /not a CycloneDX/],
+      [sbom(one, { components: undefined }), /no components list/],
+      [sbom(undefined), /does not name a published/], [sbom({ ...one, version: '1' }), /does not name a published/],
+      [sbom({ ...one, name: '../x' }), /does not name a published/],
+      [sbom({ ...one, purl: 'pkg:npm/acme-one@0.1.0' }), /is no cargo package/],
+      [sbom(one), /both about acme-one@0\.1\.0/],
+      [' '.repeat(25 * 1024 * 1024 + 1), /no more than/],
+    ];
+    for (const [content, reason] of table) {
+      write(root, { 'bad.cdx.json': content });
+      const bad = await go('ok\nbad.cdx.json');
+      assert.match(bad.problems[0], reason);
+      assert.deepEqual(bad.subjects, [], 'one bad document means none');
+    }
+    fs.mkdirSync(path.join(root, 'empty'));
+    assert.match((await go('empty')).problems[0], /holds no/);
+    assert.match((await go('gone')).problems[0], /does not exist/);
+    fs.symlinkSync(path.join(root, 'ok/a.cdx.json'), path.join(root, 'empty/a.cdx.json'));
+    assert.match((await go('empty')).problems[0], /not a regular file/);
+  },
+
+  async 'provenance counts only when Artify verified its signature'() {
+    const root = write(sandbox(), { 'package.json': UI, 'bundle.json': { a: 1 } });
+    const { subjects } = await planned(root, { sbom: 'false', provenanceBundle: 'bundle.json' });
+    const answer = (body) => attachAll({ subjects, problems: [] }, TARGET, store([{ status: 201, body: { indexed: true, ...body } }]).io);
+    assert.deepEqual((await answer({ verification: 'verified', verifiedIdentity: 'ci' })).done, ['provenance of @acme/ui@1.2.0 attached, signed by ci']);
+    assert.match((await answer({ verification: 'failed', verificationReason: 'certificate_error' })).problems[0], /did not verify its signature \(certificate_error\)/);
+    assert.match((await answer({ signaturePresent: true })).problems[0], /did not verify/);
+  },
+
+  async 'read-back requires each document in the store\'s own list'() {
+    const digest = createHash('sha256').update(JSON.stringify({ a: 1 })).digest('hex');
+    const row = { attestationDigest: digest, indexed: true, verification: 'verified' };
+    const go = async (get, signed) => {
+      const p = onePlan();
+      p.subjects[0].documents[0].signed = signed;
+      const s = store([{ status: 201, body: { indexed: true, verification: 'verified', verifiedIdentity: 'ci' } }, get]);
+      return { ...(await attachAll(p, { ...TARGET, confirm: true }, s.io)), calls: s.calls };
+    };
+    const list = (...attestations) => ({ status: 200, body: { attestations } });
+    const good = await go(list({ attestationDigest: 'other' }, row));
+    assert.deepEqual([good.done, good.problems], [['SBOM of @acme/ui@1.2.0 attached, and read back'], []]);
+    assert.equal(good.calls[1].url, good.calls[0].url);
+    assert.equal(good.calls[1].init.method, undefined, 'a GET');
+    assert.equal(good.calls[1].init.headers.authorization, `Bearer ${SECRET}`);
+    assert.deepEqual((await go(list({ ...row, attestationDigest: `sha256:${digest}` }), true)).problems, []);
+    for (const [get, reason, signed] of [
+      [list(), /does not list it/], [list({ ...row, indexed: false }), /not as indexed/],
+      [list({ ...row, verification: 'failed' }), /not as verified/, true],
+      [{ status: 200, body: {} }, /sent no list/], [{ status: 403, body: { error: 'forbidden' } }, /packages:read/],
+    ]) {
+      const bad = await go(get, signed);
+      assert.match(bad.problems[0], reason);
+      assert.deepEqual(bad.done, []);
+    }
   },
 
   async 'a signed VEX document is one statement about every version it names, signed once'() {

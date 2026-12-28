@@ -282,10 +282,12 @@ one step per package in a monorepo.
 | `packages` | the crate in `working-directory`, or the only publishable one | cargo only: published crates, separated by spaces, commas or newlines |
 | `sbom` | `true` | `false` attaches no SBOM |
 | `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
+| `sbom-files` | — | Attach SBOMs made elsewhere to versions already published (see below) |
 | `provenance-bundle` | — | Attach a Sigstore bundle (see below) |
 | `vex-files` | — | Attach OpenVEX documents: one file or directory per line (see below) |
 | `sign-vex` | `false` | `true` signs the `vex-files`, publicly and permanently (see below) |
 | `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex` only: where to look up the packages' digests |
+| `read-back` | `false` | `true` also requires each document in the store's own list afterwards. The token needs `packages:read` too |
 | `dry-run` | `false` | `true` only checks: signs and attaches nothing, and needs no token (see below) |
 | `on-failure` | `warn` | `fail` fails the step when something is not attached |
 | `attestations-url` | `https://attestations.artify.monster` | The store |
@@ -319,6 +321,28 @@ allow-listed environment without the token, an empty `HOME`, and for cargo a
 job's own environment, to download private dependencies. This keeps the token
 from being handed over; it is not a sandbox, and a generator runs as the same user.
 
+### SBOMs for versions already published
+
+`sbom-files` attaches CycloneDX 1.5 or 1.6 JSON files that you made elsewhere, for
+example to give older versions one. List a file, or a directory of `*.cdx.json`
+files, per line. Each goes to the version that its own `metadata.component`
+names, so no package has to be checked out:
+
+```yaml
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: cargo
+      tenant: acme
+      sbom-files: sboms
+      read-back: 'true'
+      on-failure: fail
+```
+
+Every file is checked first. If one is not such a document, is over 25 MiB, names
+no exact version, or names the same version as another, none is attached. An empty
+directory is a problem too. This input goes alone: not with `packages`,
+`provenance-bundle` or `vex-files`.
+
 ### Build provenance (opt-in)
 
 Sign the published bytes with `actions/attest-build-provenance` and pass the
@@ -328,6 +352,9 @@ bundle. It is off by default for two reasons:
   on GitHub Enterprise Cloud. Public repositories have them on every current plan.
 - In a public repository the signature goes to a public, permanent
   transparency log, with the repository's and workflow's identity.
+
+A bundle counts as attached only when Artify **verified its signature**. One it
+could not verify is stored all the same, and reported as `on-failure` says.
 
 The job also needs `attestations: write`. Attest **the exact file that was
 uploaded**, or the store answers `422 subject_mismatch`:

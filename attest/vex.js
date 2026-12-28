@@ -181,4 +181,4 @@ function unreviewed(documents, ecosystem, { name, version }, bom) {
   return [...others].filter((claim) => !current.has(claim));
 }
 
-module.exports = { readDocuments, names, namedSubjects, documentsFor, unreviewed };
+module.exports = { productOf, readDocuments, names, namedSubjects, documentsFor, unreviewed };
