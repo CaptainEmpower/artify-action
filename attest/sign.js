@@ -18,6 +18,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { execFileSync } = require('node:child_process');
 const { request } = require('./request.js');
@@ -107,9 +108,14 @@ async function alreadySigned({ url, token, signer, predicate, digest, others }, 
     throw new Error(`Artify already has it, signed, and could not verify the signature (${unverified.verificationReason || unverified.verification}). ` +
       'Another would likely fare no better; to sign again all the same, raise the document\'s version');
   }
-  const stored = attestations.filter((row) => row.uploaderType === 'user').length;
-  if (stored + others >= MAX_PER_VERSION) {
-    throw new Error(`the version already has ${stored} attestations${others ? `, and this run adds ${others} more` : ''}; the store takes no more than ${MAX_PER_VERSION}`);
+  const stored = attestations.filter((row) => row.uploaderType === 'user');
+  if (stored.length + others.length < MAX_PER_VERSION) return false;
+  // Bytes the store has already take no second place. A document to be signed is
+  // new to it, whatever unsigned copy it has: it gets the bundle.
+  const digests = new Set(stored.map((row) => row.attestationDigest));
+  const added = others.filter((d) => d.sign || !digests.has(createHash('sha256').update(fs.readFileSync(d.file)).digest('hex'))).length;
+  if (stored.length + added >= MAX_PER_VERSION) {
+    throw new Error(`the version already has ${stored.length} attestations${added ? `, and this run adds ${added} more` : ''}; the store takes no more than ${MAX_PER_VERSION}`);
   }
   return false;
 }
@@ -152,7 +158,7 @@ async function prepare(plan, { work, tenant, ecosystem, token, base, registry, s
           'Check that it is published, under this exact spelling, and not held by a publish rule');
         const url = storeUrl(base, { tenant, ecosystem, name, version });
         // An SBOM, a provenance bundle, and the VEX documents already prepared.
-        const others = use.subject.documents.filter((d) => !d.held && (!d.sign || d.statement)).length;
+        const others = use.subject.documents.filter((d) => !d.held && (!d.sign || d.statement));
         use.held = await alreadySigned({ url, token, signer, predicate, digest, others }, io);
         if (use.held) continue;
         await assertAttachable({ url, token }, io);
