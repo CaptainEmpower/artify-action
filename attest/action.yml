@@ -67,6 +67,15 @@ inputs:
       digests. Empty uses https://<ecosystem>.artify.monster/t/<tenant>.
     required: false
     default: ''
+  dry-run:
+    description: >-
+      'true': only check. Generate the SBOM and check every document as usual,
+      list what would be attached to which version, and stop: nothing is signed
+      or attached, no token is needed, and neither the registry nor the store is
+      asked anything. Any problem fails the step, whatever on-failure says.
+      'false' (default): sign and attach.
+    required: false
+    default: 'false'
   on-failure:
     description: >-
       'warn' (default): when something cannot be generated or attached, say so in
@@ -81,8 +90,8 @@ inputs:
 
 outputs:
   attached:
-    description: "'true' when everything asked for is attached, else 'false'."
-    value: ${{ steps.attach.outputs.attached }}
+    description: "'true' when everything asked for is attached, else 'false', as after a dry run."
+    value: ${{ steps.attach.outputs.attached || 'false' }}
 
 runs:
   using: 'composite'
@@ -92,7 +101,7 @@ runs:
       shell: bash
       run: printf 'action_path=%s\n' "$GITHUB_ACTION_PATH" >> "$GITHUB_OUTPUT"
 
-    # Generates; is not given the token. The job's environment may hold it all
+    # Generates and checks; a dry run ends here. Is not given the token. The job's environment may hold it all
     # the same, so sbom.js starts the generators with an allow-listed one.
     - name: Generate the SBOM
       id: plan
@@ -108,6 +117,7 @@ runs:
         ATTEST_PROVENANCE_BUNDLE: ${{ inputs.provenance-bundle }}
         ATTEST_VEX_FILES: ${{ inputs.vex-files }}
         ATTEST_SIGN_VEX: ${{ inputs.sign-vex }}
+        ATTEST_DRY_RUN: ${{ inputs.dry-run }}
         ATTEST_ON_FAILURE: ${{ inputs.on-failure }}
       with:
         script: |
@@ -116,7 +126,7 @@ runs:
 
     # Holds the token; runs no other program. Writes what is to be signed.
     - name: Look up the versions the VEX documents name
-      if: ${{ inputs.sign-vex == 'true' }}
+      if: ${{ inputs.sign-vex == 'true' && inputs.dry-run != 'true' }}
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
         ACTION_PATH: ${{ steps.path.outputs.action_path }}
@@ -134,7 +144,7 @@ runs:
     # Runs cosign, with the job's OIDC identity. Not with the token: the root
     # action exports it to the whole job, so it is blanked here.
     - name: Sign the VEX documents
-      if: ${{ inputs.sign-vex == 'true' }}
+      if: ${{ inputs.sign-vex == 'true' && inputs.dry-run != 'true' }}
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
         ACTION_PATH: ${{ steps.path.outputs.action_path }}
@@ -148,6 +158,7 @@ runs:
     # Holds the token; runs no other program.
     - name: Attach to the published version
       id: attach
+      if: ${{ inputs.dry-run != 'true' }}
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
         ACTION_PATH: ${{ steps.path.outputs.action_path }}

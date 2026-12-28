@@ -418,11 +418,25 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
   return { subjects, problems, planFile };
 }
 
+// What a dry run says instead of attaching. Every problem fails it: nothing has
+// been published that a red job would come too late for.
+function reportDryRun(core, { subjects, problems }) {
+  for (const { name, version, documents } of subjects) {
+    for (const { kind, sign } of documents) core.info(`artify-attest: dry run: would ${sign ? 'sign and attach' : 'attach'} ${kind} to ${name}@${version}`);
+  }
+  for (const problem of problems) core.error(`artify-attest: ${problem}`);
+  if (problems.length > 0) core.setFailed('artify-attest: dry run: not everything asked for could be attached');
+  else core.notice('artify-attest: dry run: the checks passed; nothing was signed or attached');
+}
+
 // The github-script entry point.
 async function run({ core }) {
   const e = process.env;
   try {
-    const { planFile } = await plan({
+    const dryRun = e.ATTEST_DRY_RUN || 'false';
+    // The later steps run unless this is 'true', so nothing else may pass for it.
+    if (dryRun !== 'true' && dryRun !== 'false') throw new ConfigError(`dry-run must be 'true' or 'false' (got '${dryRun}')`);
+    const result = await plan({
       ecosystem: e.ATTEST_ECOSYSTEM,
       tenant: e.ATTEST_TENANT,
       workingDirectory: e.ATTEST_WORKING_DIRECTORY || '.',
@@ -440,7 +454,8 @@ async function run({ core }) {
       log: (line) => core.info(line),
       warn: (line) => core.warning(line),
     });
-    core.setOutput('plan', planFile);
+    if (dryRun === 'true') reportDryRun(core, result);
+    else core.setOutput('plan', result.planFile);
   } catch (err) {
     core.setFailed(`artify-attest: ${err.message}`);
   }

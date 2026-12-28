@@ -845,6 +845,33 @@ const cases = {
     assert.match((await attempt({ ATTEST_ON_FAILURE: 'warn' }, broken)).failed, /no token/);
     assert.equal((await attempt({ ATTEST_TOKEN: SECRET }, { subjects: [], problems: [] })).outputs.attached, 'true');
   },
+
+  async 'a dry run checks without a token, lists what would be attached and hands on no plan'() {
+    const root = write(sandbox(), { 'good.json': twoVersions(), 'bad.json': vexDoc([claim({ justification: 'trust me' })]) });
+    const attempt = async (env) => {
+      const out = coreStub();
+      const info = [];
+      out.core.info = (line) => info.push(line);
+      await withEnv({
+        RUNNER_TEMP: sandbox(), GITHUB_WORKSPACE: root, ATTEST_ECOSYSTEM: 'npm', ATTEST_TENANT: 'acme',
+        ATTEST_SBOM: 'false', ATTEST_VEX_FILES: 'good.json', ...env,
+      }, () => planRun({ core: out.core }));
+      return { ...out, info: info.filter((line) => line.includes('dry run')) };
+    };
+    const good = await attempt({ ATTEST_DRY_RUN: 'true', ATTEST_SIGN_VEX: 'true' });
+    assert.equal(good.failed, null);
+    assert.deepEqual(good.outputs, {});
+    assert.deepEqual(good.info, ['1.0.0', '1.1.0'].map((v) => `artify-attest: dry run: would sign and attach VEX good.json to @acme/ui@${v}`));
+    assert.match((await attempt({ ATTEST_DRY_RUN: 'true' })).info[0], /would attach VEX/);
+
+    const bad = await attempt({ ATTEST_DRY_RUN: 'true', ATTEST_VEX_FILES: 'good.json\nbad.json', ATTEST_ON_FAILURE: 'warn' });
+    assert.match(bad.failed, /dry run/);
+    assert.match(bad.errors[0], /bad\.json: statement 1 is not_affected without a justification/);
+    assert.deepEqual(bad.info, []);
+
+    for (const value of ['yes', 'TRUE']) assert.match((await attempt({ ATTEST_DRY_RUN: value })).failed, /dry-run must be/);
+    for (const value of ['', 'false']) assert.ok((await attempt({ ATTEST_DRY_RUN: value })).outputs.plan, 'a real run gets its plan');
+  },
 };
 
 (async () => {

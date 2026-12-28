@@ -250,11 +250,33 @@ jobs:
           sign-vex: 'true'
           registry-url: ${{ env.STORE }}/t/acme
           attestations-url: ${{ env.STORE }}
+      # A dry run needs no token, and sends nothing even when told to sign.
+      - id: dry
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          sbom: 'false'
+          vex-files: new.openvex.json
+          sign-vex: 'true'
+          dry-run: 'true'
+          registry-url: ${{ env.STORE }}/t/acme
+          attestations-url: ${{ env.STORE }}
+      - run: sed 's/"@context"/"context"/' new.openvex.json > bad.openvex.json
+      - id: dry-bad
+        continue-on-error: true
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          sbom: 'false'
+          vex-files: bad.openvex.json
+          dry-run: 'true'
       - name: The signed one was recognised, and the new one was not sent unsigned
         env:
-          RESULTS: held=${{ steps.held.outputs.attached }} new=${{ steps.new.outcome }}/${{ steps.new.outputs.attached }}
+          RESULTS: held=${{ steps.held.outputs.attached }} new=${{ steps.new.outcome }}/${{ steps.new.outputs.attached }} dry=${{ steps.dry.outcome }}/${{ steps.dry.outputs.attached }} bad=${{ steps.dry-bad.outcome }}
         run: |
-          [ "$RESULTS" = 'held=true new=success/false' ] || { echo "::error::got '$RESULTS'"; exit 1; }
+          [ "$RESULTS" = 'held=true new=success/false dry=success/false bad=failure' ] || { echo "::error::got '$RESULTS'"; exit 1; }
           # Written once the registry and the store have agreed to it, just before the signature.
           grep -l '"pkg:npm/%40acme/ui@1.1.0"' "$RUNNER_TEMP"/artify-attest-*/statement-0.json || { echo "::error::the new one never got as far as the signature"; exit 1; }
           [ ! -s "$RUNNER_TEMP/sign.log" ] || { cat "$RUNNER_TEMP/sign.log"; echo "::error::a document was sent"; exit 1; }
