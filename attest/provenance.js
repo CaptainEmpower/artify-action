@@ -21,15 +21,22 @@ const isFile = (file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile() 
 
 // The statement names the commit GitHub says the run is about. A job that has
 // checked out another one would sign a false statement, for good: refuse.
-function assertCheckout(dir, commit) {
+//
+// In a container job the checkout belongs to another user, and git then reads it
+// only if the user's own configuration trusts it: hence a HOME for this one call.
+function assertCheckout(dir, commit, work) {
+  const home = fs.mkdtempSync(path.join(work, 'git-'));
+  fs.writeFileSync(path.join(home, '.gitconfig'), '[safe]\n\tdirectory = *\n');
+  const { GIT_CONFIG_GLOBAL, ...env } = process.env;
   let head;
   try {
-    head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, env: { ...env, HOME: home }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   } catch (err) {
     throw new Error(`cannot tell which commit is checked out: ${String(err.stderr || err.message).trim()}`);
   }
   if (head !== commit) {
-    throw new Error(`the checkout is at ${head}, but this run is about ${commit}, which is what the signature would say. Run the workflow on the commit to publish`);
+    throw new Error(`the checkout is at ${head}, but this run is about ${commit}, which is what the signature would say. ` +
+      'Run the workflow on the commit to publish; a package in a git submodule cannot be signed for this way');
   }
 }
 

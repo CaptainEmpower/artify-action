@@ -1058,6 +1058,14 @@ const cases = {
     const { r, s } = await provenance({ commit: 'e'.repeat(40) });
     assert.deepEqual([r.done, s.runs(), r.problems.length], [[], [], 1]);
     assert.match(r.problems[0], /^no provenance: the checkout is at [0-9a-f]{40}, but this run is about e{40}/);
+    // As in a container job, where the checkout belongs to another user.
+    const root = write(sandbox(), { 'package.json': UI, 'acme-ui-1.2.0.tgz': {} });
+    const head = commitOf(root);
+    const foreign = await withEnv({ GIT_TEST_ASSUME_DIFFERENT_OWNER: '1' }, () => {
+      assert.throws(() => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, stdio: 'pipe' }), /dubious ownership/);
+      return planned(root, { sbom: 'false', signProvenanceFiles: 'acme-ui-1.2.0.tgz' }, { commit: head });
+    });
+    assert.deepEqual([foreign.problems, foreign.subjects[0].documents.length], [[], 1]);
     const loose = await planned(write(sandbox(), { 'package.json': UI, 'a.tgz': {} }), { sbom: 'false', signProvenanceFiles: 'a.tgz' });
     assert.match(loose.problems.join(), /^no provenance: cannot tell which commit is checked out: /);
   },

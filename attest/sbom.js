@@ -407,7 +407,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   }
   if (wantsProvenance) {
     await attempt('no provenance', async () => {
-      assertCheckout(dir, commit);
+      assertCheckout(dir, commit, work);
       const built = archives(signProvenanceFiles, realWorkspace, ecosystem);
       for (const s of subjects) {
         // One file for all: they get one signature.

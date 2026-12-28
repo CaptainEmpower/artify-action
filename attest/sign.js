@@ -12,7 +12,7 @@
 // A signature is public for good, so it is made last and as seldom as possible:
 // not before every version the document names is known to take it from this
 // token, once however many versions those are, and not again for a version that
-// already has it, verified or not.
+// already has it: a VEX document verified or not, provenance only if verified.
 //
 // Both rewrite the plan file. attach.js sends no document that still says
 // `sign`, so one that could not be signed is reported, never sent unsigned.

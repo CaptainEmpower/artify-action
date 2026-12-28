@@ -387,7 +387,8 @@ Name the files that this job built and published, in the job that did so:
   provenance from a workflow of the same repository.
   Provenance that Artify could not verify does not count, so another is signed.
 - **The checkout must be at the run's own commit**, because the statement names
-  that one. If the job checked out another, nothing is signed.
+  that one. If the job checked out another, or the package is in a git submodule,
+  nothing is signed.
 - Do not use it for versions published earlier or elsewhere: the statement would
   say that this run built them.
 - **It cannot release a version that a publish rule holds**, such as a signature
