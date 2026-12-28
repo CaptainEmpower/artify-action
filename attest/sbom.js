@@ -15,6 +15,7 @@ const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const vex = require('./vex.js');
+const { readSboms } = require('./sbom-files.js');
 
 class ConfigError extends Error {}
 
@@ -269,7 +270,10 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool }) {
       // Component ids carry the checkout's absolute path; make them relative.
       const text = fs.readFileSync(path.join(s.dir, `${output}.json`), 'utf8');
       const prefix = JSON.stringify(`file://${root.startsWith('/') ? '' : '/'}${posix(root)}`).slice(1, -1);
-      return JSON.parse(text.replaceAll(prefix, 'file://'));
+      const bom = JSON.parse(text.replaceAll(prefix, 'file://'));
+      const { name, version } = bom.metadata?.component ?? {};
+      if (name !== s.name || version !== s.version) throw new Error(`the SBOM of ${s.name}@${s.version} says it is about ${name}@${version}`);
+      return bom;
     });
   } finally {
     for (const file of written) fs.rmSync(file, { force: true });
@@ -314,7 +318,7 @@ function checkedDocument(file, workspace, input) {
 
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
 async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
-  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, provenanceBundle, vexFiles = '', signVex = 'false', onFailure } = inputs;
+  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', provenanceBundle, vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
       ? "this action attests npm and cargo packages; attach to an agent package with `artify-cli attestation attach`"
@@ -328,6 +332,14 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
   const wantsVex = vexFiles.trim() !== '';
   if (signVex !== 'true' && signVex !== 'false') throw new ConfigError(`sign-vex must be 'true' or 'false' (got '${signVex}')`);
   if (signVex === 'true' && !wantsVex) throw new ConfigError("sign-vex is 'true', but vex-files is empty");
+  if (readBack !== 'true' && readBack !== 'false') throw new ConfigError(`read-back must be 'true' or 'false' (got '${readBack}')`);
+  // SBOMs of versions already published: each says which one it is about.
+  const sbomsOnly = sbomFiles.trim() !== '';
+  if (sbomsOnly) {
+    const other = Object.entries({ 'sbom: false': sbom === 'false', 'sbom-file': sbomFile, packages: packages.trim(), 'provenance-bundle': provenanceBundle, 'vex-files': wantsVex })
+      .filter(([, set]) => set).map(([name]) => name);
+    if (other.length > 0) throw new ConfigError(`sbom-files goes alone, to the version each document names; remove ${other.join(', ')}`);
+  }
   // VEX alone is about versions already published: the documents say which.
   const vexOnly = sbom === 'false' && !provenanceBundle && wantsVex;
   if (sbom === 'false' && !provenanceBundle && !wantsVex) {
@@ -350,9 +362,10 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
   const work = fs.mkdtempSync(path.join(fs.realpathSync(temp), 'artify-attest-'));
   const home = path.join(work, 'home');
   fs.mkdirSync(home);
-  const env = ecosystem === 'cargo' && !vexOnly ? cargoEnv(home) : cleanEnv(home);
+  const published = vexOnly || sbomsOnly;
+  const env = ecosystem === 'cargo' && !published ? cargoEnv(home) : cleanEnv(home);
 
-  const found = vexOnly ? [] : ecosystem === 'npm' ? [npmSubject(dir)] : cargoSubjects(dir, wanted, env);
+  const found = published ? [] : ecosystem === 'npm' ? [npmSubject(dir)] : cargoSubjects(dir, wanted, env);
   const subjects = found.map(({ name, version }) => ({ name, version, documents: [] }));
   const problems = [];
   const attempt = async (what, fn) => {
@@ -363,7 +376,11 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
     }
   };
 
-  if (sbomFile) {
+  if (sbomsOnly) {
+    await attempt('no SBOM', () => {
+      for (const { name, version, file } of readSboms(sbomFiles, realWorkspace, ecosystem)) subjects.push({ name, version, documents: [{ kind: 'SBOM', file }] });
+    });
+  } else if (sbomFile) {
     await attempt('no SBOM', () => {
       subjects[0].documents.push({ kind: 'SBOM', file: checkedDocument(sbomFile, realWorkspace, 'sbom-file') });
     });
@@ -382,7 +399,7 @@ async function plan(inputs, { temp, workspace, io, log = () => {}, warn = () => 
   if (provenanceBundle) {
     await attempt('no provenance', () => {
       const file = checkedDocument(provenanceBundle, realWorkspace, 'provenance-bundle');
-      for (const s of subjects) s.documents.push({ kind: 'provenance', file });
+      for (const s of subjects) s.documents.push({ kind: 'provenance', file, signed: true });
     });
   }
   if (wantsVex) {
@@ -443,9 +460,11 @@ async function run({ core }) {
       packages: e.ATTEST_PACKAGES || '',
       sbom: e.ATTEST_SBOM || 'true',
       sbomFile: e.ATTEST_SBOM_FILE || '',
+      sbomFiles: e.ATTEST_SBOM_FILES || '',
       provenanceBundle: e.ATTEST_PROVENANCE_BUNDLE || '',
       vexFiles: e.ATTEST_VEX_FILES || '',
       signVex: e.ATTEST_SIGN_VEX || 'false',
+      readBack: e.ATTEST_READ_BACK || 'false',
       onFailure: e.ATTEST_ON_FAILURE || 'warn',
     }, {
       temp: e.RUNNER_TEMP,

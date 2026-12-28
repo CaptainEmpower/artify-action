@@ -155,6 +155,16 @@ jobs:
           vex-files: testdata/attest/vex/ms.openvex.json
           attestations-url: ${{ env.STORE }}
           on-failure: fail
+      # SBOMs alone, made elsewhere: each says which version it is about.
+      - id: files
+        uses: ./attest
+        with:
+          ecosystem: npm
+          tenant: acme
+          sbom-files: testdata/attest/sboms
+          read-back: 'true'
+          attestations-url: ${{ env.STORE }}
+          on-failure: fail
       - id: missing
         uses: ./attest
         with:
@@ -184,11 +194,11 @@ jobs:
         env:
           RESULTS: >-
             npm=${{ steps.npm.outputs.attached }} again=${{ steps.again.outputs.attached }}
-            cargo=${{ steps.cargo.outputs.attached }} vex=${{ steps.vex.outputs.attached }} missing=${{ steps.missing.outcome }}/${{ steps.missing.outputs.attached }}
+            cargo=${{ steps.cargo.outputs.attached }} vex=${{ steps.vex.outputs.attached }} files=${{ steps.files.outputs.attached }} missing=${{ steps.missing.outcome }}/${{ steps.missing.outputs.attached }}
             mismatch=${{ steps.mismatch.outcome }} unsupported=${{ steps.unsupported.outcome }}
         run: |
           cat "$RUNNER_TEMP/attest.log"
-          want='npm=true again=true cargo=true vex=true missing=success/false mismatch=failure unsupported=failure'
+          want='npm=true again=true cargo=true vex=true files=true missing=success/false mismatch=failure unsupported=failure'
           [ "$RESULTS" = "$want" ] || { echo "::error::got '$RESULTS', expected '$want'"; exit 1; }
           node testdata/check-attest-log.js "$RUNNER_TEMP/attest.log"
           [ -z "$(git status --porcelain)" ] || { git status --porcelain; echo "::error::the action left files in the checkout"; exit 1; }

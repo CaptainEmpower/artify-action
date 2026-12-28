@@ -4,6 +4,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const { request } = require('./request.js');
 
 const DEFAULT_URL = 'https://attestations.artify.monster';
@@ -83,12 +84,32 @@ async function attach({ url, token, body, signed }, io) {
   throw new Error([`the store answered ${status}${tries}: ${serverMessage(answer)}`, HINTS[status]].filter(Boolean).join('. '));
 }
 
+// Ask the store what it now holds for the version, and return why each document
+// just sent is not there as it should be. Throws when the store does not say.
+async function readBack({ url, token, sent }, io) {
+  const { status, body } = await request(url, { headers: { authorization: `Bearer ${token}` }, redirect: 'manual' }, 'artify-attest: read back', io);
+  if (status !== 200) {
+    const hint = status === 403 ? '. The token needs packages:read as well, to read back' : '';
+    throw new Error(`the store answered ${status}: ${serverMessage(body)}${hint}`);
+  }
+  const rows = stored(body).attestations;
+  if (!Array.isArray(rows)) throw new Error('the store sent no list');
+  return sent.map(({ digest, signed }) => {
+    const row = rows.find((r) => String(r.attestationDigest).replace(/^sha256:/, '') === digest);
+    if (!row) return 'the store does not list it';
+    if (row.indexed !== true) return 'the store lists it, but not as indexed';
+    if (signed && row.verification !== 'verified') return `the store lists it, but not as verified (${row.verificationReason || row.verification})`;
+    return null;
+  });
+}
+
 // Attach every planned document, however many fail. Returns { done, problems }.
-async function attachAll({ subjects, problems }, { base, tenant, ecosystem, token }, io) {
+async function attachAll({ subjects, problems }, { base, tenant, ecosystem, token, confirm = false }, io) {
   const done = [];
   const failed = [...problems];
   for (const { name, version, documents } of subjects) {
     const url = storeUrl(base, { tenant, ecosystem, name, version });
+    const sent = [];
     for (const { kind, file, sign, signed, held } of documents) {
       try {
         if (held) {
@@ -96,12 +117,25 @@ async function attachAll({ subjects, problems }, { base, tenant, ecosystem, toke
           continue;
         }
         if (sign) throw new Error('it was not signed');
-        const outcome = await attach({ url, token, body: fs.readFileSync(file), signed }, io);
-        done.push(`${kind} of ${name}@${version} ${outcome}`);
+        const body = fs.readFileSync(file);
+        const outcome = await attach({ url, token, body, signed }, io);
+        sent.push({ what: `${kind} of ${name}@${version}`, outcome, signed, digest: createHash('sha256').update(body).digest('hex') });
       } catch (err) {
         failed.push(`${kind} of ${name}@${version} not attached: ${err.message}`);
       }
     }
+    let faults = [];
+    if (confirm && sent.length > 0) {
+      try {
+        faults = await readBack({ url, token, sent }, io);
+      } catch (err) {
+        faults = sent.map(() => err.message);
+      }
+    }
+    sent.forEach(({ what, outcome }, i) => {
+      if (faults[i]) failed.push(`${what} ${outcome}, but not confirmed: ${faults[i]}`);
+      else done.push(`${what} ${outcome}${confirm ? ', and read back' : ''}`);
+    });
   }
   return { done, problems: failed };
 }
@@ -120,6 +154,7 @@ async function run({ core }) {
   try {
     result = await attachAll(JSON.parse(fs.readFileSync(e.ATTEST_PLAN, 'utf8')), {
       base: e.ATTEST_URL, tenant: e.ATTEST_TENANT, ecosystem: e.ATTEST_ECOSYSTEM, token,
+      confirm: e.ATTEST_READ_BACK === 'true',
     }, { log: (line) => core.warning(line) });
   } catch (err) {
     core.setFailed(`artify-attest: ${err.message}`);

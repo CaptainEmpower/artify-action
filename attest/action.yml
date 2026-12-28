@@ -37,8 +37,20 @@ inputs:
     description: 'Attach this CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON file instead of generating one. Relative to the workspace.'
     required: false
     default: ''
+  sbom-files:
+    description: >-
+      Attach these CycloneDX 1.5/1.6 JSON files, made elsewhere, to versions
+      already published: one file, or directory of *.cdx.json files, per line,
+      relative to the workspace. Each goes to the version its own
+      metadata.component names, so nothing has to be checked out. Goes alone:
+      not with sbom: false, sbom-file, packages, provenance-bundle or vex-files.
+    required: false
+    default: ''
   provenance-bundle:
-    description: 'Attach this Sigstore bundle, e.g. the `bundle-path` output of actions/attest-build-provenance. Empty attaches none.'
+    description: >-
+      Attach this Sigstore bundle, e.g. the `bundle-path` output of
+      actions/attest-build-provenance. It counts as attached only when Artify
+      verified its signature. Empty attaches none.
     required: false
     default: ''
   vex-files:
@@ -67,6 +79,14 @@ inputs:
       digests. Empty uses https://<ecosystem>.artify.monster/t/<tenant>.
     required: false
     default: ''
+  read-back:
+    description: >-
+      'true': after attaching, ask the store for its list and require every
+      document just sent in it, indexed, and verified if it is signed. The token
+      needs packages:read as well. 'false' (default): the store's answer to each
+      attach is enough.
+    required: false
+    default: 'false'
   dry-run:
     description: >-
       'true': only check. Generate the SBOM and check every document as usual,
@@ -114,9 +134,11 @@ runs:
         ATTEST_PACKAGES: ${{ inputs.packages }}
         ATTEST_SBOM: ${{ inputs.sbom }}
         ATTEST_SBOM_FILE: ${{ inputs.sbom-file }}
+        ATTEST_SBOM_FILES: ${{ inputs.sbom-files }}
         ATTEST_PROVENANCE_BUNDLE: ${{ inputs.provenance-bundle }}
         ATTEST_VEX_FILES: ${{ inputs.vex-files }}
         ATTEST_SIGN_VEX: ${{ inputs.sign-vex }}
+        ATTEST_READ_BACK: ${{ inputs.read-back }}
         ATTEST_DRY_RUN: ${{ inputs.dry-run }}
         ATTEST_ON_FAILURE: ${{ inputs.on-failure }}
       with:
@@ -167,6 +189,7 @@ runs:
         ATTEST_TENANT: ${{ inputs.tenant }}
         ATTEST_TOKEN: ${{ inputs.token }}
         ATTEST_URL: ${{ inputs.attestations-url }}
+        ATTEST_READ_BACK: ${{ inputs.read-back }}
         ATTEST_ON_FAILURE: ${{ inputs.on-failure || 'warn' }}
       with:
         script: |
