@@ -286,6 +286,7 @@ one step per package in a monorepo.
 | `vex-files` | — | Attach OpenVEX documents: one file or directory per line (see below) |
 | `sign-vex` | `false` | `true` signs the `vex-files`, publicly and permanently (see below) |
 | `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex` only: where to look up the packages' digests |
+| `dry-run` | `false` | `true` only checks: signs and attaches nothing, and needs no token (see below) |
 | `on-failure` | `warn` | `fail` fails the step when something is not attached |
 | `attestations-url` | `https://attestations.artify.monster` | The store |
 
@@ -431,6 +432,27 @@ published, and only to that version. With `sbom: 'false'` and no
   status to `affected` or `under_investigation`, without the justification and
   `impact_statement`, and attach it again.
 - The documents are attached **unsigned** by default, so Artify names no verified signer.
+
+#### Check them on a pull request
+
+With `dry-run: 'true'` the step makes the same checks, lists the versions each
+document would go to, and stops. It needs no token and no `id-token: write`, and a
+document it refuses fails the job, whatever `on-failure` says:
+
+```yaml
+on: pull_request
+# ...
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: cargo
+      tenant: acme
+      sbom: 'false'
+      vex-files: .github/vex
+      dry-run: 'true'
+```
+
+It does not ask the registry whether those versions exist. It works with an SBOM
+or provenance too: the SBOM is generated, and not attached.
 
 #### Sign them (opt-in)
 
