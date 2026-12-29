@@ -151,6 +151,11 @@ function promote(bom, { name, version }) {
   return bom;
 }
 
+// pnpm writes the versions of pnpm itself and of config dependencies as a YAML
+// document of their own, before the workspace's. It has an `importers:` too, so
+// only the last document says what the workspace's packages are.
+const pnpmWorkspaceDocument = (text) => text.split(/^---[ \t]*\r?\n/m).at(-1);
+
 // The keys of the lockfile's `importers:` block: the workspace's packages.
 function pnpmImporters(text) {
   const lines = text.split(/\r?\n/);
@@ -167,7 +172,7 @@ function pnpmImporters(text) {
 
 async function pnpmLockSbom(subject, lock, { work, env, io, fetchTool }) {
   const copy = path.join(work, 'copy');
-  const text = fs.readFileSync(path.join(lock.root, lock.file), 'utf8');
+  const text = pnpmWorkspaceDocument(fs.readFileSync(path.join(lock.root, lock.file), 'utf8'));
   const importers = pnpmImporters(text);
   const member = posix(path.relative(lock.root, subject.dir)) || '.';
   if (!importers.includes(member)) {

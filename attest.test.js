@@ -39,7 +39,7 @@ function fakeTool(dir, { bom, fail, cargoCrates }) {
   const script = path.join(dir, 'generator.js');
   fs.writeFileSync(script, `#!${process.execPath}
     const fs = require('fs');
-    const files = fs.existsSync('package.json') ? { manifest: JSON.parse(fs.readFileSync('package.json')), entries: fs.readdirSync('.') } : {};
+    const files = fs.existsSync('package.json') ? { manifest: JSON.parse(fs.readFileSync('package.json')), entries: fs.readdirSync('.'), ...(fs.existsSync('pnpm-lock.yaml') && { lockfile: fs.readFileSync('pnpm-lock.yaml', 'utf8') }) } : {};
     const cargoHome = process.env.CARGO_HOME && fs.readdirSync(process.env.CARGO_HOME);
     fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ env: process.env, args: process.argv.slice(2), cargoHome, ...files }));
     if (${JSON.stringify(fail ?? '')}) { console.error(${JSON.stringify(fail ?? '')}); process.exit(1); }
@@ -296,6 +296,21 @@ const cases = {
     assert.deepEqual(r.problems, []);
     assert.deepEqual(r.seen().args.slice(0, 2), ['--filter', './packages/ui']);
     assert.ok(r.seen().args.includes('--prod') && r.seen().args.includes('1.6'));
+  },
+
+  async "a pnpm lockfile that starts with pnpm's own versions is read for the workspace after them"() {
+    const own = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.10.0\n        version: 12.10.0\n\npackages:\n\n  pnpm@12.10.0: {}\n\n";
+    const workspace = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/ui:\n    dependencies:\n      ms:\n        version: 2.1.3\n\npackages:\n";
+    for (const eol of ['\n', '\r\n']) {
+      const root = write(sandbox(), {
+        'package.json': { private: true }, 'packages/ui/package.json': UI,
+        'pnpm-lock.yaml': `${own}---\n${workspace}`.replaceAll('\n', eol),
+      });
+      const r = await planned(root, { workingDirectory: 'packages/ui' }, { bom: UI_BOM });
+      assert.deepEqual(r.problems, []);
+      assert.deepEqual(r.seen().args.slice(0, 2), ['--filter', './packages/ui']);
+      assert.equal(r.seen().lockfile, workspace.replaceAll('\n', eol));
+    }
   },
 
   'pnpm importers are read with their quotes and empty bodies'() {
