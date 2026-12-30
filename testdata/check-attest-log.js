@@ -19,6 +19,7 @@ assert.deepEqual(puts.map((p) => [p.status, p.url, p.statements ? 'VEX' : p.subj
   [201, '/t/acme/attestations/cargo/acme-one/0.1.0', 'VEX', ''],
   [201, '/t/acme/attestations/cargo/acme_two/0.2.0', 'acme_two', 'ryu'],
   [201, '/t/acme/attestations/pypi/acme-py/1.0.0b1', 'acme-py', 'six'],
+  [201, '/t/acme/attestations/pypi/acme-poetry/1.0.0', 'acme-poetry', 'six'],
   [201, ui, 'VEX', ''],
   [201, '/t/acme/attestations/npm/%40acme%2Fui/1.1.0', 'ui', 'ms'],
   [404, '/t/acme/attestations/npm/%40acme%2Funpublished/1.2.0', '@acme/unpublished', 'ms'],

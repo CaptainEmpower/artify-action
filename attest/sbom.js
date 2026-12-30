@@ -60,7 +60,9 @@ function exec(file, args, options) {
   try {
     return execFileSync(file, args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
   } catch (err) {
-    const said = String(err.stderr || err.message).trim().slice(-1500);
+    const all = String(err.stderr || err.message).trim();
+    // Whole lines only: half a line can hide what is in it from what redacts it.
+    const said = all.length > 1500 ? all.slice(-1500).replace(/^[^\n]*\n?/, '') || all.slice(0, 1500) : all;
     throw new Error(`${path.basename(file)} failed: ${said}`);
   }
 }
@@ -337,7 +339,7 @@ function checkedDocument(file, workspace, input) {
 
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
 async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
-  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
+  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', lockfile = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
       ? "this action attests npm, cargo and pypi packages; attach to an agent package with `artify-cli attestation attach`"
@@ -369,6 +371,9 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   const wanted = packages.split(/[\s,]+/).filter(Boolean);
   if (ecosystem !== 'cargo' && wanted.length > 0) {
     throw new ConfigError(`packages is for cargo workspaces; for ${ecosystem} use one step per package, with working-directory`);
+  }
+  if (lockfile && (ecosystem !== 'pypi' || sbom === 'false' || sbomFile || sbomsOnly)) {
+    throw new ConfigError('lockfile says what to generate the SBOM of a pypi package from; remove it');
   }
   // A Python version is several files, and signing and VEX here know versions of one.
   if (ecosystem === 'pypi' && (wantsProvenance || wantsVex)) {
@@ -411,7 +416,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
     });
   } else if (sbom === 'true') {
     await attempt('no SBOM was generated', async () => {
-      const boms = await GENERATE[ecosystem](found, { work, env, io, log, fetchTool, exec, workspace: realWorkspace });
+      const boms = await GENERATE[ecosystem](found, { work, env, io, log, warn, fetchTool, exec, lockfile, workspace: realWorkspace });
       const timestamp = commitTime(dir);
       boms.forEach((bom, i) => {
         const file = path.join(work, `sbom-${i}.cdx.json`);
@@ -499,6 +504,7 @@ async function run({ core }) {
       sbom: e.ATTEST_SBOM || 'true',
       sbomFile: e.ATTEST_SBOM_FILE || '',
       sbomFiles: e.ATTEST_SBOM_FILES || '',
+      lockfile: e.ATTEST_LOCKFILE || '',
       provenanceBundle: e.ATTEST_PROVENANCE_BUNDLE || '',
       signProvenanceFiles: e.ATTEST_SIGN_PROVENANCE_FILES || '',
       vexFiles: e.ATTEST_VEX_FILES || '',
