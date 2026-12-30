@@ -41,7 +41,7 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | ansible   | `https://ansible.artify.monster/t/<tenant>` | `ANSIBLE_GALAXY_SERVER_LIST=artify` and that server's URL and token |
 | conan     | `https://conan.artify.monster`  | remote `artify`, placed first, and its `CONAN_LOGIN_USERNAME_ARTIFY`, `CONAN_PASSWORD_ARTIFY` |
 | conda     | `https://conda.artify.monster`  | `~/.netrc` (`0600`) and `ARTIFY_CONDA_CHANNEL`, for conda, mamba and micromamba |
-| go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`; `~/_netrc` on Windows) and `GOPROXY=<registry-url>,https://proxy.golang.org,direct` |
+| go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`) and `GOPROXY=<registry-url>,https://proxy.golang.org,direct` |
 | helm      | `https://helm.artify.monster`   | `helm repo add artify`                                      |
 | huggingface | `https://huggingface.artify.monster` | `HF_ENDPOINT`, `HF_TOKEN`; needs `token-mode: exchange` |
 | nuget     | `https://nuget.artify.monster/t/<tenant>` | source `artify` and its `NuGetPackageSourceCredentials_artify` |
@@ -51,6 +51,13 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | terraform | `https://terraform.artify.monster` | `TF_TOKEN_terraform_artify_monster`, for Terraform 1.2 and later and OpenTofu; no path in the URL, and no `layout: path-prefix` |
 | cocoapods | `https://cocoapods.artify.monster` | `ARTIFY_COCOAPODS_URL`                                   |
 | agent     | `https://agents.artify.monster/t/<tenant>` | `ARTIFY_AGENT_URL`                               |
+
+For `npm`, "`~/.npmrc`" is the file that `NPM_CONFIG_USERCONFIG` names when it is
+set, as `actions/setup-node` does with its `registry-url`.
+
+For `go` and `conda`, "`~/.netrc`" is the file you already have: `$NETRC`, or
+`~/_netrc` when only that exists. The action exports `NETRC` when it isn't
+`~/.netrc`, and on Windows, so that the client finds it.
 
 `conan`, `docker`, `helm` and `nuget` (`dotnet`) run the client, so install it in
 an earlier step. Nothing else is needed on the runner: the action is JavaScript
@@ -240,7 +247,7 @@ not cache or hash `credentials.toml`, and a later publish step's step-local
 `docker buildx --secret` or `curl`) should read `steps.<id>.outputs.token`.
 
 > **On-disk lifecycle note:** because this is a composite action (no `post`
-> hook), `$CARGO_HOME/credentials.toml` (and `~/.npmrc`, `~/.netrc`, `~/.gem/credentials`, Docker or Helm config)
+> hook), `$CARGO_HOME/credentials.toml` (and `~/.npmrc`, `~/.netrc`, `~/.gem/credentials`, or the files used in their place, Docker or Helm config)
 > remains on disk until the runner exits or the token expires. Never cache
 > `$CARGO_HOME` / `~/.cargo` wholesale with `actions/cache` (use
 > `Swatinem/rust-cache`, which excludes `credentials.toml`), and on

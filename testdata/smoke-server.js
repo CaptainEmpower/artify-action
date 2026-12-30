@@ -3,8 +3,8 @@
 //
 // POST (the token exchange): refuses the first request with a 429
 // (Retry-After: 1), then answers with a token. It logs one line per request:
-// the attempt number, whether a Bearer credential came with it, and whether the
-// body was JSON.
+// the attempt number, whether a Bearer credential came with it, whether the body
+// was JSON, and the body.
 //
 // PUT /t/<tenant>/attestations/<ecosystem>/<package>/<version>: the attestation
 // store. The first PUT is refused with a 429. After that a package whose name
@@ -35,7 +35,7 @@ function exchange(req, res, body) {
   let json = true;
   try { JSON.parse(body); } catch { json = false; }
   const bearer = /^Bearer \S+$/.test(req.headers.authorization || '');
-  append(`${exchanges} bearer=${bearer} json=${json} ${req.method} ${req.url}`);
+  append(`${exchanges} bearer=${bearer} json=${json} ${req.method} ${req.url} ${body}`);
   if (exchanges === 1) {
     answer(res, 429, { success: false, error: { code: 'RATE_LIMIT_EXCEEDED', retryAfter: 1 } }, { 'retry-after': '1' });
     return;

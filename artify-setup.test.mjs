@@ -38,7 +38,7 @@ function run(inputs, { files = {}, home = fs.mkdtempSync(path.join(os.tmpdir(), 
   };
   try {
     configure(
-      { HOME: home, PATH: '', ARTIFY_TOKEN: 'tok123', ...inputs },
+      { HOME: home, USERPROFILE: home, PATH: '', ARTIFY_TOKEN: 'tok123', ...inputs },
       { setEnv: (name, value) => { exported[name] = value; }, log: (line) => logged.push(line), platform }
     );
   } catch (error) {
@@ -98,13 +98,30 @@ test('npm: no scope, a trailing slash, an empty layout, and an .npmrc that exist
 test('npm: the token is never in a file that others can read', () => {
   const chmod = fs.chmodSync;
   const seen = [];
+  let direct;
+  let linked;
   fs.chmodSync = (file, mode) => { seen.push(fs.readFileSync(file, 'utf8')); chmod(file, mode); };
   try {
-    ok(on('npm'), { files: { '.npmrc': 'fund=false' } });
+    direct = ok(on('npm'), { files: { '.npmrc': 'fund=false' } });
+    if (!windows) {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-'));
+      fs.symlinkSync('real', path.join(home, '.npmrc'));
+      linked = ok(on('npm'), { home, files: { real: '' } });
+    }
   } finally {
     fs.chmodSync = chmod;
   }
   assert.ok(!seen.join().includes('tok123'));
+  assert.equal(direct.file('.npmrc'), 'fund=false\nregistry=https://npm.artify.monster/\n//npm.artify.monster/:_authToken=tok123\n');
+  if (linked) linked.isPrivate('real');
+});
+test('npm: writes the file that npm is told to read', () => {
+  for (const name of ['NPM_CONFIG_USERCONFIG', 'npm_config_userconfig']) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-'));
+    const r = ok(on('npm', { [name]: path.join(home, 'mine') }), { home });
+    assert.match(r.file('mine'), /tok123/);
+    assert.ok(!r.exists('.npmrc'));
+  }
 });
 test('npm: path-prefix keeps the base path in the auth key', () => {
   const r = ok({ ECOSYSTEM: 'npm', REGISTRY_URL: 'https://api.example/t/acme', LAYOUT: 'path-prefix', NPM_SCOPE: '@acme' });
@@ -187,6 +204,12 @@ token = "fresh-tok"
 `);
   r.isPrivate('.cargo/credentials.toml');
 });
+test('cargo: a second run, or a config.toml without a final newline, leaves one table', () => {
+  const r = ok(on('cargo'), { files: { '.cargo/config.toml': '[net]\nretry = 3' } });
+  const once = '[net]\nretry = 3\n[registries.artify]\nindex = "sparse+https://cargo.artify.monster/"\n';
+  assert.equal(r.file('.cargo/config.toml'), once);
+  assert.equal(ok(on('cargo'), { home: r.home }).file('.cargo/config.toml'), once);
+});
 test('cargo: replaces quoted and spaced TOML headers', () => {
   for (const header of ['[registries."captain"]', "[registries.'captain']", '[ registries . captain ]', '["registries"."captain"]']) {
     const r = ok(on('cargo', { CARGO_REGISTRY_NAME: 'captain', EXPORT: 'token-only' }), { files: { '.cargo/credentials.toml': `${header}\ntoken = "stale-tok"\n` } });
@@ -220,7 +243,7 @@ test('ansible', () => {
 });
 test('ansible and go need the tenant in the URL', () => {
   for (const ecosystem of ['ansible', 'go']) {
-    for (const slash of ['', '/']) {
+    for (const slash of ['', '/', '//']) {
       const r = refused({ ECOSYSTEM: ecosystem, REGISTRY_URL: `https://${ecosystem}.artify.monster${slash}` }, new RegExp(`needs the tenant for ${ecosystem}`));
       assert.ok(!r.exists('.netrc'));
     }
@@ -247,22 +270,67 @@ test('go with a port writes both names go may look for, once', () => {
 test('netrc: keeps a macro at the end of the file whole', () => {
   const r = ok(on('conda'), { files: { '.netrc': 'machine a.example login a password b\nmacdef init\ncd /pub\n\n' } });
   assert.equal(r.file('.netrc'), 'machine conda.artify.monster login token password tok123\nmachine a.example login a password b\nmacdef init\ncd /pub\n\n');
+  // White space alone does not end one.
+  const spaces = ok(on('conda'), { files: { '.netrc': 'macdef init\ncd /\n  \n\n' } });
+  assert.ok(spaces.file('.netrc').endsWith('macdef init\ncd /\n  \n\n'));
 });
-// Each client reads one of the two files, so a new one must not hide the other.
-test('netrc: a new file on Windows starts with the entries of the other', () => {
+// Clients read one file each, so a second one would hide the caller's entries.
+test('netrc: uses the file the caller has, and names it where a client would not find it', () => {
   const own = 'machine git.example login u password p\n';
-  const go = ok(GO, { platform: 'win32', files: { '.netrc': own } });
-  assert.equal(go.file('_netrc'), `machine go.artify.monster login token password tok123\n${own}`);
-  assert.equal(go.file('.netrc'), own);
-  const conda = ok(on('conda'), { platform: 'win32', files: { _netrc: own } });
-  assert.equal(conda.file('.netrc'), `machine conda.artify.monster login token password tok123\n${own}`);
-  assert.ok(!ok(on('conda'), { files: { _netrc: own } }).file('.netrc').includes('git.example'));
+  for (const platform of ['linux', 'win32']) {
+    for (const [ecosystem, inputs] of [['go', GO], ['conda', on('conda')]]) {
+      for (const [names, expected] of [
+        [[], '.netrc'],
+        [['.netrc'], '.netrc'],
+        [['_netrc'], '_netrc'],
+        [['.netrc', '_netrc'], ecosystem === 'go' && platform === 'win32' ? '_netrc' : '.netrc'],
+      ]) {
+        const what = `${ecosystem} on ${platform} with ${names.join(' and ') || 'neither'}`;
+        const r = ok(inputs, { platform, files: Object.fromEntries(names.map((name) => [name, own])) });
+        assert.match(r.file(expected), /password tok123\n/, what);
+        assert.deepEqual(fs.readdirSync(r.home).sort(), [...new Set([...names, expected])].sort(), what);
+        for (const name of names) assert.ok(r.file(name).endsWith(own), what);
+        const named = platform === 'win32' || expected !== '.netrc' ? path.join(r.home, expected) : undefined;
+        assert.equal(r.exported.NETRC, named, what);
+      }
+    }
+  }
+  assert.ok(!('NETRC' in ok({ ...GO, NETRC: path.join(os.tmpdir(), `artify-${process.pid}`) }, { platform: 'win32' }).exported));
 });
-test('go on Windows reads _netrc, and conda reads .netrc there too', () => {
-  const go = ok(GO, { platform: 'win32' });
-  assert.ok(go.exists('_netrc') && !go.exists('.netrc'));
-  const conda = ok(on('conda'), { platform: 'win32' });
-  assert.ok(conda.exists('.netrc') && !conda.exists('_netrc'));
+test('on Windows the home directory is USERPROFILE, but for gem', () => {
+  const [home, profile] = [0, 1].map(() => fs.mkdtempSync(path.join(os.tmpdir(), 'artify-')));
+  for (const inputs of [GO, on('npm'), on('cargo')]) ok({ ...inputs, USERPROFILE: profile }, { home, platform: 'win32' });
+  assert.deepEqual(fs.readdirSync(profile).sort(), ['.cargo', '.netrc', '.npmrc']);
+  ok(on('rubygems', { USERPROFILE: profile }), { home, platform: 'win32' });
+  assert.deepEqual(fs.readdirSync(home), ['.gem']);
+});
+test("the caller's own lines keep every byte", () => {
+  const own = Buffer.concat([Buffer.from('# '), Buffer.from([0xe9, 0xc3, 0xa0]), Buffer.from('\n')]);
+  const cases = [
+    ['.netrc', on('conda'), Buffer.concat([Buffer.from('machine git.example login u password p'), Buffer.from([0xe9, 0xa0]), Buffer.from('q\u00e0\n')])],
+    ['.npmrc', on('npm'), own],
+    ['.gem/credentials', on('rubygems'), own],
+    ['.cargo/config.toml', on('cargo'), own],
+    ['.cargo/credentials.toml', on('cargo'), own],
+  ];
+  for (const [name, inputs, text] of cases) {
+    const r = ok(inputs, { files: { [name]: text } });
+    assert.ok(fs.readFileSync(path.join(r.home, name)).includes(text), name);
+  }
+});
+test('refuses a credentials file that is not a file, and one it cannot replace is written in place', { skip: windows }, () => {
+  // As NETRC=/dev/null, which root could replace; a directory is safe to try.
+  refused({ ...GO, NETRC: fs.mkdtempSync(path.join(os.tmpdir(), 'artify-')) }, /not a regular file/);
+  const rename = fs.renameSync;
+  fs.renameSync = () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); }; // a file mounted on its own
+  try {
+    const r = ok(on('npm'), { files: { '.npmrc': 'fund=false\n' } });
+    assert.match(r.file('.npmrc'), /^fund=false\nregistry=.*\n.*tok123\n$/);
+    r.isPrivate('.npmrc');
+    assert.deepEqual(fs.readdirSync(r.home), ['.npmrc']);
+  } finally {
+    fs.renameSync = rename;
+  }
 });
 test('conda, and a second ecosystem in the same file', () => {
   const r = ok(on('conda', { REGISTRY_URL: 'https://conda.artify.monster/' }));
@@ -347,6 +415,13 @@ test('rubygems uses the XDG file when that is the one gem reads', () => {
   assert.ok(!r.exists('.gem'));
   assert.equal(r.file(xdg), `${own}https://rubygems.artify.monster: tok123\n`);
   r.isPrivate(xdg);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-'));
+  const moved = ok(on('rubygems', { XDG_DATA_HOME: path.join(home, 'data') }), { home, files: { 'data/gem/credentials': own } });
+  assert.match(moved.file('data/gem/credentials'), /tok123/);
+  // gem looks for the user's gems in ~/.gem as soon as that exists.
+  const gems = ok(on('rubygems'), { files: { '.local/share/gem/ruby/3.3.0/gems/mine/a.rb': '' } });
+  assert.ok(!gems.exists('.gem'));
+  assert.match(gems.file(xdg), /tok123/);
   const both = ok(on('rubygems'), { files: { [xdg]: own, '.gem/credentials': '---\n' } });
   assert.equal(both.file(xdg), own);
   assert.match(both.file('.gem/credentials'), /tok123/);

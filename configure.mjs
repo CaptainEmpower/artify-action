@@ -25,28 +25,40 @@ const fail = (message) => {
 
 // ---------------------------------------------------------------- files
 
-const readIfPresent = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
+// The files here may hold the caller's own lines in any encoding, so they are
+// read and written byte for byte, one character per byte, and only ASCII white
+// space counts as white space. `bytes` is for text of ours.
+function readIfPresent(file) {
+  if (!fs.existsSync(file)) return '';
+  // NETRC=/dev/null, say, which writePrivate would replace.
+  if (!fs.statSync(file).isFile()) fail(`${file} is not a regular file, so no credential can go there`);
+  return fs.readFileSync(file, 'latin1');
+}
+const bytes = (text) => Buffer.from(text).toString('latin1');
 const lines = (text) => text.replace(/(\r?\n)+$/, '').split(/\r?\n/);
+const endLine = (text) => text.replace(/([^\n])$/, '$1\n');
 
 /**
  * Replace a credentials file, mode 0600, without a moment at which it is
  * readable by others or half written. A symbolic link is written through, so the
- * file it points to stays the one in use.
+ * file it points to stays the one in use, and so is a file that is mounted on its
+ * own or in a directory we cannot write, which cannot be replaced.
  */
 function writePrivate(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+  const inPlace = () => {
     if (fs.existsSync(file)) fs.chmodSync(file, 0o600);
-    fs.writeFileSync(file, text, { mode: 0o600 });
-    return;
-  }
+    fs.writeFileSync(file, text, { encoding: 'latin1', mode: 0o600 });
+  };
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return inPlace();
   const temporary = `${file}.${randomBytes(6).toString('hex')}`;
   try {
-    fs.writeFileSync(temporary, text, { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(temporary, text, { encoding: 'latin1', mode: 0o600, flag: 'wx' });
     fs.renameSync(temporary, file);
   } catch (error) {
     fs.rmSync(temporary, { force: true });
-    throw error;
+    if (!fs.existsSync(file) || !['EBUSY', 'EACCES', 'EPERM', 'EROFS'].includes(error.code)) throw error;
+    inPlace();
   }
 }
 
@@ -63,12 +75,12 @@ export function netrcWithout(text, machines) {
   for (const line of lines(text)) {
     if (macro) {
       kept.push(line);
-      macro = line.trim() !== '';
+      macro = line !== ''; // white space does not end one for Python
       continue;
     }
     let out = '';
     let dropped = false;
-    for (const match of line.matchAll(/(\s*)(\S+)/g)) {
+    for (const match of line.matchAll(/([ \t\v\f\r]*)([^ \t\v\f\r]+)/g)) {
       const [both, , word] = match;
       if (expected === 'machine') {
         expected = '';
@@ -103,10 +115,10 @@ export function netrcWithout(text, machines) {
 }
 
 /**
- * $CARGO_HOME/credentials.toml's text without [registries.<name>], in any way
+ * The text of one of $CARGO_HOME's files without [registries.<name>], in any way
  * TOML can spell that header, and with every other table.
  */
-function cargoCredentialsWithout(text, name) {
+function cargoFileWithout(text, name) {
   if (!text) return '';
   const quoted = (word) => `(?:"${word}"|'${word}'|${word})`;
   const ours = new RegExp(`^\\[\\s*${quoted('registries')}\\s*\\.\\s*${quoted(name)}\\s*\\]$`);
@@ -138,7 +150,8 @@ function cargoCredentialsWithout(text, name) {
  *                        config (npm, helm), is a CLI login (docker) or is
  *                        ARTIFY_TOKEN itself (agent, cocoapods, generic),
  *                        token-only is refused rather than silently doing nothing.
- *   HOME, and optionally CARGO_HOME, NETRC, COMPOSER_AUTH and what the clients read
+ *   HOME (USERPROFILE on Windows), and optionally CARGO_HOME, NETRC,
+ *   NPM_CONFIG_USERCONFIG, COMPOSER_AUTH and what the clients read
  *
  * `setEnv(name, value)` exports a variable to the job's later steps, and
  * `log(line)` prints one. Every input is checked before anything is written.
@@ -171,7 +184,8 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
   const tokenOnly = mode === 'token-only';
   // Without a trailing slash; the clients that want one add it.
   const url = layout === 'subdomain' ? base : `${base}/${ecosystem}`;
-  const home = env.HOME || os.homedir();
+  // On Windows only a few clients read HOME; go, npm, cargo and Python do not.
+  const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir();
 
   CLIENTS[ecosystem]({
     env, ecosystem, registryUrl, layout, token, tokenOnly, base, hostAndPath, host, url, home, platform, setEnv, log,
@@ -212,20 +226,23 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
  * The credential for the clients that read ~/.netrc, for this host only. Any
  * entry the file has for the host is replaced: go and curl use the first one,
  * conda the last. Go 1.24 and later look for the port as well, the others don't.
- * On Windows go looks for _netrc first, and before 1.24 for nothing else, and
- * conda for .netrc first. Each reads one file only, so a new one starts with the
- * entries of the other.
+ *
+ * Clients read one file each and don't agree which when the name is _netrc or the
+ * system is Windows. So the entry goes into the file the caller has, never into a
+ * second one that would hide it, and NETRC names the file for the clients that
+ * would not find it by themselves.
  */
-function writeNetrc({ env, ecosystem, home, host, hostname, token, platform }) {
+function writeNetrc({ env, ecosystem, home, host, hostname, token, platform, setEnv }) {
   const go = ecosystem === 'go';
-  const [preferred, other] = go ? ['_netrc', '.netrc'] : ['.netrc', '_netrc'];
-  const inHome = path.join(home, platform === 'win32' ? preferred : '.netrc');
-  const file = env.NETRC || inHome;
-  const from = !env.NETRC && platform === 'win32' && !fs.existsSync(inHome) ? path.join(home, other) : file;
+  const usual = path.join(home, '.netrc');
+  const other = path.join(home, '_netrc');
+  const order = go && platform === 'win32' ? [other, usual] : [usual, other];
+  const file = env.NETRC || order.find((candidate) => fs.existsSync(candidate)) || usual;
   const names = go && host !== hostname ? [host, hostname] : [hostname];
-  const ours = names.map((name) => `machine ${name} login token password ${token}\n`).join('');
-  const others = netrcWithout(readIfPresent(from), names);
+  const ours = bytes(names.map((name) => `machine ${name} login token password ${token}\n`).join(''));
+  const others = netrcWithout(readIfPresent(file), names);
   writePrivate(file, others ? `${ours}${others}\n` : ours);
+  if (!env.NETRC && (file !== usual || platform === 'win32')) setEnv('NETRC', file);
 }
 
 const NEEDS_ARTIFY_TOKEN = 'requests to it carry ARTIFY_TOKEN, which token-only does not export; use export: false and read the `token` output';
@@ -260,7 +277,10 @@ const CLIENTS = {
     // .cargo/config.toml, and a second table written here would be a second
     // source of truth for the index URL.
     if (!tokenOnly) {
-      fs.appendFileSync(path.join(cargoHome, 'config.toml'), `[registries.${name}]\nindex = "sparse+${url}/"\n`);
+      // Replaced when it is there: cargo refuses a file with the table twice.
+      const config = path.join(cargoHome, 'config.toml');
+      const others = cargoFileWithout(readIfPresent(config), name);
+      fs.writeFileSync(config, `${others}${bytes(`[registries.${name}]\nindex = "sparse+${url}/"\n`)}`, 'latin1');
     }
     // Write the rotating token to credentials.toml (or legacy `credentials` when
     // present, matching Cargo's lookup order) rather than exporting
@@ -272,7 +292,7 @@ const CLIENTS = {
     const legacy = path.join(cargoHome, 'credentials');
     const file = fs.existsSync(legacy) ? legacy : path.join(cargoHome, 'credentials.toml');
     const quoted = token.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-    writePrivate(file, `${cargoCredentialsWithout(readIfPresent(file), name)}[registries.${name}]\ntoken = "${quoted}"\n`);
+    writePrivate(file, `${cargoFileWithout(readIfPresent(file), name)}[registries.${name}]\ntoken = "${quoted}"\n`);
     // The registry is auth-required (its config.json), and cargo then sends a
     // token only through a configured credential provider. Static string, so it
     // never rotates Swatinem/rust-cache's key, and set by environment so no
@@ -349,9 +369,9 @@ const CLIENTS = {
     const scope = env.NPM_SCOPE || '';
     if (scope && !/^@./s.test(scope)) fail(`scope must look like @name (got '${scope}')`);
     const registry = `${scope ? `${scope}:` : ''}registry=${url}/`;
-    const file = path.join(home, '.npmrc');
-    const own = readIfPresent(file).replace(/([^\n])$/, '$1\n');
-    writePrivate(file, `${own}${registry}\n//${url.replace(/^https?:\/\//, '')}/:_authToken=${token}\n`);
+    // The file npm reads: actions/setup-node names another one, for example.
+    const file = env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || path.join(home, '.npmrc');
+    writePrivate(file, endLine(readIfPresent(file)) + bytes(`${registry}\n//${url.replace(/^https?:\/\//, '')}/:_authToken=${token}\n`));
   },
 
   // NuGet reads the credential of the source `artify` from this variable, for
@@ -420,11 +440,14 @@ const CLIENTS = {
   // a gemspec can name another one (allowed_push_host), so the token is not put
   // there.
   rubygems({ env, home, hostname, setEnv, log, url, token }) {
-    // gem reads one file: ~/.gem/credentials, or without it the XDG one. A new
-    // ~/.gem/credentials would hide the keys in the other.
-    const usual = path.join(home, '.gem', 'credentials');
-    const xdg = path.join(env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'gem', 'credentials');
-    const file = !fs.existsSync(usual) && fs.existsSync(xdg) ? xdg : usual;
+    // gem reads one file: ~/.gem/credentials, or without it the XDG one. It also
+    // looks for the user's gems in ~/.gem when that exists. So neither is created
+    // where it would hide what the caller has in the XDG directory.
+    const gemHome = env.HOME || home; // on Windows too
+    const usual = path.join(gemHome, '.gem', 'credentials');
+    const xdg = path.join(env.XDG_DATA_HOME || path.join(gemHome, '.local', 'share'), 'gem', 'credentials');
+    const xdgInUse = fs.existsSync(xdg) || (!fs.existsSync(path.dirname(usual)) && fs.existsSync(path.dirname(xdg)));
+    const file = !fs.existsSync(usual) && xdgInUse ? xdg : usual;
     const others = lines(readIfPresent(file) || '---').filter((line) => {
       const entry = line.replace(/["']/g, '');
       return !entry.startsWith(`${url}: `) && !entry.startsWith(`${url}/: `);
