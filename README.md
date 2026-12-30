@@ -342,12 +342,12 @@ commit gives the same SBOM, so running the step again adds nothing.
 | `pnpm-lock.yaml` | pnpm's own `pnpm sbom` | includes the workspace packages yours depends on |
 | `Cargo.lock` | `cargo-cyclonedx` | dependencies for every platform. Build dependencies are listed with scope `excluded`. Default features. Linux and macOS runners |
 | `uv.lock` | `uv export` | dependencies for every platform and Python version, without extras. Read offline. A workspace package yours depends on is listed without a package URL. Linux and macOS runners |
-| `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml` | this action | dependencies for every platform, without extras and development groups. One from git, a URL or a path is listed without a package URL. PDM's and pip's files do not always say which index a package is from |
-| a requirements file | this action | what the file and those it includes with `-r` list. Without hashes nothing says that the list is whole, so the SBOM marks it as unknown and the step warns |
+| `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml` | this action | production dependencies, without extras and development groups. One from git, a URL or a path is listed without a package URL. A `pylock.toml` covers the platforms it was made for. PDM's and pip's files do not always say which index a package is from |
+| a requirements file | this action | what the file and those it includes with `-r` list. Without hashes, or without a requirement that `pyproject.toml` has for some platforms, the list may not be whole: the SBOM marks it as unknown, and the step warns |
 
-A Python lockfile that lacks a package `pyproject.toml` requires fails the SBOM. A
-changed version range is not noticed, so check the lockfile before the build
-(`uv lock --check`, `poetry check --lock`, `pdm lock --check`).
+A Python lockfile that is behind `pyproject.toml` fails the SBOM: when it lacks a
+required package, or has it at a version that the range there does not allow. For
+a requirement with a marker (`; sys_platform == "win32"`) the step only warns.
 
 For yarn, bun, Windows runners with pnpm, cargo or uv, or a package built in a
 directory the lockfile does not know (`dist/`), pass `sbom-file`.

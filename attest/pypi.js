@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { versionOf } = require('./pypi-names.js');
-const { lockedSbom, readsLock, unlisted } = require('./python-locks.js');
+const { lockedSbom, readsLock, compared } = require('./python-locks.js');
 
 // The text of a table. Not a TOML parser: it reads two plain strings before
 // anything is downloaded, and a parser has to agree with both before an SBOM
@@ -42,6 +42,12 @@ const LOCKS = ['uv.lock', 'poetry.lock', 'pdm.lock', 'Pipfile.lock', 'pylock.tom
 
 // The lockfile to read: the one that was named, or the only one beside the
 // project. A uv workspace has its uv.lock above the project.
+const nearestUvLock = (dir, workspace) => {
+  for (let at = dir; ; at = path.dirname(at)) {
+    if (fs.existsSync(path.join(at, 'uv.lock'))) return path.join(at, 'uv.lock');
+    if (at === workspace || at === path.dirname(at)) return null;
+  }
+};
 function findLock(dir, workspace, named) {
   if (named) {
     const file = path.resolve(workspace, named);
@@ -49,15 +55,15 @@ function findLock(dir, workspace, named) {
     const real = fs.realpathSync(file);
     if (path.relative(workspace, real).startsWith('..')) throw new Error(`lockfile ${named} is outside the workspace`);
     if (path.basename(file) !== 'uv.lock' && !readsLock(file)) throw new Error(`lockfile ${named} is none that this action reads (${LOCKS.join(', ')} or a requirements .txt)`);
+    // uv takes the one it finds, and cannot be given another.
+    if (path.basename(file) === 'uv.lock' && file !== nearestUvLock(dir, workspace)) throw new Error(`lockfile ${named} is not the uv.lock of the project in ${dir}`);
     return file;
   }
   const beside = LOCKS.filter((f) => fs.existsSync(path.join(dir, f)));
   if (beside.length > 1) throw new Error(`${dir} has ${beside.join(' and ')}; say which one the package is locked by, with lockfile`);
   if (beside.length === 1) return path.join(dir, beside[0]);
-  for (let at = dir; at !== workspace && at !== path.dirname(at);) {
-    at = path.dirname(at);
-    if (fs.existsSync(path.join(at, 'uv.lock'))) return path.join(at, 'uv.lock');
-  }
+  const above = nearestUvLock(dir, workspace);
+  if (above) return above;
   throw new Error(`no lockfile in ${dir} (${LOCKS.join(', ')}). Name one with lockfile, such as a requirements.txt that pins ` +
     'every package, or generate an SBOM yourself and pass it as sbom-file');
 }
@@ -96,7 +102,18 @@ function uvSbom(subject, cli, { env, exec }) {
   return bom;
 }
 
-async function pypiSboms([subject], { workspace, work, env, io, log, warn, fetchTool, exec, lockfile }) {
+// Tools quote the files they cannot read, and the URLs in those can hold a password.
+const scrub = (text) => text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s"'<>]*)/gi, (_, scheme, rest) => scheme + rest.replace(/^[^/]*@/, '').replace(/\?.*$/, ''));
+
+async function pypiSboms(subjects, context) {
+  try {
+    return await generate(subjects, context);
+  } catch (err) {
+    throw new Error(scrub(err.message));
+  }
+}
+
+async function generate([subject], { workspace, work, env, io, log, warn, fetchTool, exec, lockfile }) {
   const lock = findLock(subject.dir, workspace, lockfile);
   const label = path.relative(workspace, lock);
   const parser = await fetchTool('smol-toml', work, env, io);
@@ -111,13 +128,16 @@ async function pypiSboms([subject], { workspace, work, env, io, log, warn, fetch
     bom = uvSbom(subject, await fetchTool('uv', work, env, io), { env, exec });
   } else {
     try {
-      bom = lockedSbom(subject, lock, { manifest, toml, workspace });
+      const read = lockedSbom(subject, lock, { manifest, toml, workspace });
+      bom = read.bom;
+      if (read.doubt) warn(`artify-attest: ${label} may not list every package: ${read.doubt}. The SBOM says so too`);
     } catch (err) {
       throw new Error(`${label}: ${err.message}`);
     }
-    if (bom.compositions) warn(`artify-attest: ${label} has no hashes, so nothing says that it lists every package; the SBOM says so too`);
   }
-  const missing = unlisted(manifest, subject, bom);
+  const { missing, outside, unsure } = compared(manifest, subject, bom);
+  if (outside.length > 0) throw new Error(`${label} has versions that pyproject.toml does not allow: ${outside.join('; ')}; is it up to date?`);
+  if (unsure.length > 0) warn(`artify-attest: ${label} has versions that pyproject.toml does not allow, unless no platform it supports needs them: ${unsure.join('; ')}`);
   if (missing.length > 0) throw new Error(`${label} does not list ${missing.join(', ')}, which pyproject.toml requires; is it up to date?`);
   log(`artify-attest: read ${label}`);
   return [bom];

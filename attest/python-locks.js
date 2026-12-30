@@ -6,6 +6,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { versionOf, normalizeName } = require('./pypi-names.js');
+const { satisfies, poetrySatisfies } = require('./pypi-ranges.js');
+const { requirement, requirements } = require('./pypi-requirements.js');
 
 const PYPI = /^https:\/\/(?:pypi\.org\/simple|pypi\.python\.org\/simple|files\.pythonhosted\.org)(?:\/|$)/;
 
@@ -78,7 +80,9 @@ function poetry(lock, manifest) {
     return component({ name: p.name, version: p.version, index: type === 'legacy' ? url : undefined, elsewhere: type !== undefined && type !== 'legacy' });
   };
   if (packages.length > 0 && packages.every((p) => p.groups !== undefined)) {
-    return packages.filter((p) => p.groups.includes('main') && p.optional !== true).map(of);
+    // A package that an extra and a development group need is not `optional`; its marker says so.
+    const markerOf = (p) => (typeof p.markers === 'string' ? p.markers : table(p.markers).main);
+    return packages.filter((p) => p.groups.includes('main') && p.optional !== true && (!markerOf(p) || installed(markerOf(p), []))).map(of);
   }
   const byName = new Map();
   for (const p of packages) byName.set(normalizeName(p.name), [...(byName.get(normalizeName(p.name)) ?? []), p]);
@@ -90,7 +94,16 @@ function poetry(lock, manifest) {
     seen.add(key);
     for (const p of byName.get(name) ?? []) {
       found.add(p);
-      const wanted = new Set(extras.flatMap((e) => list(table(p.extras)[e]).map((r) => requirement(r)?.name)));
+      const offered = new Map(Object.entries(table(p.extras)).map(([e, needs]) => [normalizeName(e), list(needs)]));
+      const wanted = new Set();
+      const asked = extras.map(normalizeName);
+      // An extra can name others of the same package: `all = ["pkg[a,b]"]`.
+      for (const e of asked) {
+        for (const r of (offered.get(e) ?? []).map(requirement)) {
+          if (r?.name === name) asked.push(...r.extras.map(normalizeName).filter((x) => !asked.includes(x)));
+          else if (r) wanted.add(r.name);
+        }
+      }
       for (const [dep, spec] of Object.entries(table(p.dependencies))) {
         const n = normalizeName(dep);
         for (const s of list(spec)) if (s.optional !== true || wanted.has(n)) visit(n, list(s.extras));
@@ -115,62 +128,27 @@ function pylock(lock) {
 }
 
 function pipfile(lock) {
-  const indexes = new Map(list(lock._meta?.sources).map((s) => [s.name, s.url]));
+  const sources = list(lock._meta?.sources);
+  const indexes = new Map(sources.map((s) => [s.name, s.url]));
+  // Pipenv takes what names no index, and all that it needs, from the first.
   if (!lock.default) throw new Error('it has no default section');
   return Object.entries(lock.default).map(([name, p]) => component({
-    name, version: p.version?.replace(/^===?/, ''), index: indexes.get(p.index), elsewhere: Boolean(p.git ?? p.file ?? p.path),
+    name, version: p.version?.replace(/^===?/, ''), index: p.index === undefined ? sources[0]?.url : indexes.get(p.index), elsewhere: Boolean(p.git ?? p.file ?? p.path),
   }));
-}
-
-// `name[extras]` at the start of a requirement, and what follows.
-function requirement(text) {
-  const m = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[([^\]]*)\])?\s*(.*)$/s.exec(text);
-  const name = m && normalizeName(m[1].replace(/[._-]+$/, ''));
-  return name ? { name, extras: (m[2] ?? '').split(',').map((e) => e.trim()).filter(Boolean), rest: m[3] } : null;
-}
-
-// pip's requirements format. Every line has to name one version: a range says
-// what may be installed, not what was locked.
-function requirements(file, workspace, state = { seen: new Set(), index: undefined, hashed: true }) {
-  const real = fs.realpathSync(file);
-  if (path.relative(workspace, real).startsWith('..')) throw new Error(`${file} is outside the workspace`);
-  if (state.seen.has(real)) return [];
-  state.seen.add(real);
-  const found = [];
-  const lines = fs.readFileSync(real, 'utf8').replace(/\\\r?\n/g, ' ').split(/\r?\n/).map((l) => l.replace(/(^|\s)#.*$/, '').trim()).filter(Boolean);
-  for (const line of lines) {
-    const option = /^(-[a-zA-Z]|--[a-z-]+)(?:\s*=\s*|\s*)(.*)$/.exec(line);
-    if (option) {
-      const [, flag, value] = option;
-      if (flag === '-r' || flag === '--requirement') found.push(...requirements(path.resolve(path.dirname(real), value), workspace, state));
-      else if (flag === '-i' || flag === '--index-url') state.index = value;
-      // More than one index: which of them a package came from is not written down.
-      else if (flag === '--extra-index-url') state.extra = true;
-      else if ((flag === '-e' || flag === '--editable') && value !== '.') throw new Error(`'${line}' names no version`);
-      continue;
-    }
-    if (line === '.') continue;
-    const r = requirement(line);
-    const pin = r && /^\(?\s*===?\s*([^\s;,)*]+)\s*\)?\s*(?=;|--hash|$)/.exec(r.rest);
-    if (r && /^@/.test(r.rest)) found.push({ name: r.name, elsewhere: true });
-    else if (pin) found.push({ name: r.name, version: pin[1] });
-    else throw new Error(`'${line.slice(0, 80)}' does not name one version (name==version)`);
-    if (!/\s--hash[=\s]/.test(line)) state.hashed = false;
-  }
-  return state.seen.values().next().value === real
-    ? { packages: found.map((p) => component({ ...p, index: state.extra ? undefined : state.index })), complete: state.hashed }
-    : found;
 }
 
 // What the manifest requires of every install, without groups, extras or
 // anything that only some machines need.
 function declared(manifest) {
   if (manifest.project?.dependencies) {
-    return manifest.project.dependencies.map((d) => ({ ...requirement(d), marked: d.includes(';') })).filter((d) => d.name);
+    return manifest.project.dependencies.map(requirement).filter(Boolean).map((r) => {
+      const [range, marker] = r.rest.split(/;(.*)/s);
+      return { ...r, ranges: [range.startsWith('@') ? '' : range], allows: satisfies, marked: marker !== undefined };
+    });
   }
   return Object.entries(table(manifest.tool?.poetry?.dependencies)).filter(([name]) => name !== 'python').flatMap(([name, spec]) => {
     const specs = list(spec).filter((s) => s.optional !== true);
-    return specs.length === 0 ? [] : [{ name: normalizeName(name), extras: specs.flatMap((s) => list(s.extras)), marked: specs.every((s) => s.markers || s.python || s.platform) }];
+    return specs.length === 0 ? [] : [{ name: normalizeName(name), extras: specs.flatMap((s) => list(s.extras)), ranges: specs.map((s) => (typeof s === 'string' ? s : s.version ?? '')), allows: poetrySatisfies, marked: specs.every((s) => s.markers || s.python || s.platform) }];
   });
 }
 
@@ -180,33 +158,69 @@ const PYLOCK = /^pylock(?:\..+)?\.toml$/;
 const REQUIREMENTS = /\.txt$/;
 const readsLock = (file) => [...Object.keys(READERS), 'Pipfile.lock'].includes(path.basename(file)) || PYLOCK.test(path.basename(file)) || REQUIREMENTS.test(file);
 
-// What pyproject.toml requires and the SBOM does not list: the lockfile is older.
-function unlisted(manifest, subject, bom) {
-  const names = new Set((bom.components ?? []).map((c) => normalizeName(c.name)));
-  return [...new Set(declared(manifest).filter((d) => !d.marked && d.name !== subject.name && !names.has(d.name)).map((d) => d.name))];
+// Requirements whose locked version the project overrides on purpose.
+const overridden = ({ tool = {} }) => new Set([
+  ...list(tool.uv?.['override-dependencies']).map((d) => requirement(d.name ?? d)?.name),
+  ...Object.keys(table(tool.pdm?.resolution?.overrides)).map(normalizeName),
+]);
+
+// The SBOM against what pyproject.toml requires. `missing` and `outside` (locked
+// at a version that the range does not allow) mean that the lockfile is older.
+// With a marker both can be right, if no supported platform needs it: `skipped`
+// and `unsure`.
+function compared(manifest, subject, bom) {
+  const versions = new Map();
+  for (const c of bom.components ?? []) versions.set(normalizeName(c.name), [...(versions.get(normalizeName(c.name)) ?? []), c.version]);
+  const ignored = overridden(manifest);
+  const result = { missing: [], outside: [], skipped: [], unsure: [] };
+  for (const d of declared(manifest).filter(({ name }) => name !== subject.name)) {
+    const locked = versions.get(d.name);
+    if (!locked) result[d.marked ? 'skipped' : 'missing'].push(d.name);
+    else if (!ignored.has(d.name) && !locked.some((v) => v === undefined || d.ranges.some((r) => d.allows(v, r)))) {
+      result[d.marked ? 'unsure' : 'outside'].push(`${d.name} ${locked.join(' and ')} (pyproject.toml: ${d.ranges.join(' or ').trim()})`);
+    }
+  }
+  return result;
 }
 
-// `toml` reads a TOML file. Returns the CycloneDX document.
+// `toml` reads a TOML file. Returns { bom, doubt }: why the list may not be whole, if so.
 function lockedSbom(subject, file, { manifest, toml, workspace }) {
   const base = path.basename(file);
   let packages;
-  let complete = true;
-  if (base === 'Pipfile.lock') packages = pipfile(JSON.parse(fs.readFileSync(file, 'utf8')));
+  let doubt;
+  if (base === 'Pipfile.lock') {
+    let lock;
+    try {
+      lock = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      throw new Error('it is not valid JSON'); // the parser's own message quotes the file
+    }
+    packages = pipfile(lock);
+  }
   else if (READERS[base]) packages = READERS[base](toml(file), manifest);
   else if (PYLOCK.test(base)) packages = pylock(toml(file));
-  else ({ packages, complete } = requirements(file, workspace));
+  else {
+    const read = requirements(file, workspace);
+    packages = read.packages.map(component);
+    if (!read.hashed) doubt = 'it has no hashes';
+  }
   const components = [...new Map(packages.filter((c) => c.name !== subject.name).map((c) => [c['bom-ref'], c])).values()]
     .sort((a, b) => (a['bom-ref'] < b['bom-ref'] ? -1 : 1));
   const ref = `pkg:pypi/${subject.name}@${encodeURIComponent(subject.version)}`;
-  return {
+  const bom = {
     bomFormat: 'CycloneDX',
     specVersion: '1.5',
     version: 1,
     metadata: { component: { type: 'library', 'bom-ref': ref, name: subject.name, version: subject.version, purl: ref } },
     components,
-    // pip checks that a list with hashes is whole. Nothing says so of one without.
-    ...(complete ? {} : { compositions: [{ aggregate: 'unknown', assemblies: [ref] }] }),
   };
+  // These two can be made for one platform only, and do not say so.
+  if (PYLOCK.test(base) || REQUIREMENTS.test(base)) {
+    const { skipped } = compared(manifest, subject, bom);
+    if (skipped.length > 0) doubt = `it lacks ${skipped.join(', ')}, which some platforms need`;
+  }
+  if (doubt) bom.compositions = [{ aggregate: 'unknown', assemblies: [ref] }];
+  return { bom, doubt };
 }
 
-module.exports = { lockedSbom, readsLock, unlisted, installed };
+module.exports = { lockedSbom, readsLock, compared, installed };
