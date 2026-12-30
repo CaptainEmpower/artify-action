@@ -290,19 +290,24 @@ test('netrc: uses the file the caller has, and names it where a client would not
         assert.match(r.file(expected), /password tok123\n/, what);
         assert.deepEqual(fs.readdirSync(r.home).sort(), [...new Set([...names, expected])].sort(), what);
         for (const name of names) assert.ok(r.file(name).endsWith(own), what);
-        const named = platform === 'win32' || expected !== '.netrc' ? path.join(r.home, expected) : undefined;
+        const found = names.length === 2 || (platform === 'linux' && expected === '.netrc');
+        const named = found ? undefined : path.join(r.home, expected);
         assert.equal(r.exported.NETRC, named, what);
       }
     }
   }
-  assert.ok(!('NETRC' in ok({ ...GO, NETRC: path.join(os.tmpdir(), `artify-${process.pid}`) }, { platform: 'win32' }).exported));
+  // It may be set for the action's step alone, or be empty, which Python takes for a name.
+  const mine = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'artify-')), 'mine');
+  assert.equal(ok({ ...GO, NETRC: mine }).exported.NETRC, mine);
+  const empty = ok(on('conda', { NETRC: '' }));
+  assert.equal(empty.exported.NETRC, path.join(empty.home, '.netrc'));
 });
-test('on Windows the home directory is USERPROFILE, but for gem', () => {
+test('on Windows the home directory is USERPROFILE, but for npm and gem', () => {
   const [home, profile] = [0, 1].map(() => fs.mkdtempSync(path.join(os.tmpdir(), 'artify-')));
-  for (const inputs of [GO, on('npm'), on('cargo')]) ok({ ...inputs, USERPROFILE: profile }, { home, platform: 'win32' });
-  assert.deepEqual(fs.readdirSync(profile).sort(), ['.cargo', '.netrc', '.npmrc']);
-  ok(on('rubygems', { USERPROFILE: profile }), { home, platform: 'win32' });
-  assert.deepEqual(fs.readdirSync(home), ['.gem']);
+  for (const inputs of [GO, on('cargo')]) ok({ ...inputs, USERPROFILE: profile }, { home, platform: 'win32' });
+  assert.deepEqual(fs.readdirSync(profile).sort(), ['.cargo', '.netrc']);
+  for (const name of ['npm', 'rubygems']) ok(on(name, { USERPROFILE: profile }), { home, platform: 'win32' });
+  assert.deepEqual(fs.readdirSync(home).sort(), ['.gem', '.npmrc']);
 });
 test("the caller's own lines keep every byte", () => {
   const own = Buffer.concat([Buffer.from('# '), Buffer.from([0xe9, 0xc3, 0xa0]), Buffer.from('\n')]);
@@ -318,6 +323,20 @@ test("the caller's own lines keep every byte", () => {
     assert.ok(fs.readFileSync(path.join(r.home, name)).includes(text), name);
   }
 });
+test('Windows line ends and white space stay as they are', () => {
+  const netrc = 'machine a.example\r\n login a \r\n password A\r\nmacdef m\r\ncd /\r\n\r\n# t \r\n\r\n';
+  const old = `${netrc}machine conda.artify.monster login token password old\r\n`;
+  assert.ok(ok(on('conda'), { files: { '.netrc': old } }).file('.netrc').endsWith(`tok123\n${netrc}`));
+  const gem = '---\r\n:k: v\r\n';
+  assert.ok(ok(on('rubygems'), { files: { '.gem/credentials': gem } }).file('.gem/credentials').startsWith(gem));
+});
+test('cargo: keeps the comments above the next table, and text that looks like ours', () => {
+  const text = '[alias]\nx = """\n[registries.artify]\n"""\n\n# my note\n[net] # """\nretry = 3\n';
+  const old = '[registries.artify]\nindex = "old"\n# old\ntoken = "old"\n\n';
+  const r = ok(on('cargo'), { files: { '.cargo/config.toml': `${old}${text}` } });
+  assert.equal(r.file('.cargo/config.toml'), `${text}[registries.artify]\nindex = "sparse+https://cargo.artify.monster/"\n`);
+});
+test('refuses a registry-url that is not ASCII', () => refused(on('conda', { REGISTRY_URL: 'https://conda.ex\u00e4mple' }), /must be ASCII/));
 test('refuses a credentials file that is not a file, and one it cannot replace is written in place', { skip: windows }, () => {
   // As NETRC=/dev/null, which root could replace; a directory is safe to try.
   refused({ ...GO, NETRC: fs.mkdtempSync(path.join(os.tmpdir(), 'artify-')) }, /not a regular file/);

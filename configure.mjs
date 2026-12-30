@@ -35,7 +35,7 @@ function readIfPresent(file) {
   return fs.readFileSync(file, 'latin1');
 }
 const bytes = (text) => Buffer.from(text).toString('latin1');
-const lines = (text) => text.replace(/(\r?\n)+$/, '').split(/\r?\n/);
+const lines = (text) => text.replace(/\n$/, '').split('\n'); // a \r stays on its line
 const endLine = (text) => text.replace(/([^\n])$/, '$1\n');
 
 /**
@@ -75,11 +75,12 @@ export function netrcWithout(text, machines) {
   for (const line of lines(text)) {
     if (macro) {
       kept.push(line);
-      macro = line !== ''; // white space does not end one for Python
+      macro = line !== '' && line !== '\r'; // other white space does not end one for Python
       continue;
     }
     let out = '';
     let dropped = false;
+    let end = line.match(/[ \t\v\f\r]*$/)[0];
     for (const match of line.matchAll(/([ \t\v\f\r]*)([^ \t\v\f\r]+)/g)) {
       const [both, , word] = match;
       if (expected === 'machine') {
@@ -93,6 +94,7 @@ export function netrcWithout(text, machines) {
         expected = '';
       } else if (word.startsWith('#')) {
         out += line.slice(match.index);
+        end = '';
         break;
       } else if (word === 'machine') {
         [expected, held, skip, dropped] = [word, both, false, true];
@@ -108,7 +110,7 @@ export function netrcWithout(text, machines) {
       else out += both;
     }
     if (expected === 'machine') held += ' ';
-    if (out || !dropped) kept.push(out);
+    if (out || !dropped) kept.push(out + end);
   }
   if (macro) kept.push(''); // without it Python, and so conda, refuses the file
   return kept.join('\n');
@@ -116,18 +118,33 @@ export function netrcWithout(text, machines) {
 
 /**
  * The text of one of $CARGO_HOME's files without [registries.<name>], in any way
- * TOML can spell that header, and with every other table.
+ * TOML can spell that header. Every other table is kept, with the comments above
+ * it.
  */
 function cargoFileWithout(text, name) {
   if (!text) return '';
   const quoted = (word) => `(?:"${word}"|'${word}'|${word})`;
   const ours = new RegExp(`^\\[\\s*${quoted('registries')}\\s*\\.\\s*${quoted(name)}\\s*\\]$`);
+  const kept = [];
   let skip = false;
-  const kept = text.replace(/\n$/, '').split('\n').filter((line) => {
+  let above = []; // comments that may belong to the next table
+  let string = ''; // the quotes that end the multi-line string we are in
+  for (const line of lines(text)) {
     const trimmed = line.replace(/\s*#.*/, '').trim();
-    if (trimmed.startsWith('[')) skip = ours.test(trimmed);
-    return !skip;
-  });
+    if (!string && trimmed.startsWith('[')) {
+      skip = ours.test(trimmed);
+      if (!skip) kept.push(...above);
+      above = [];
+    }
+    if (!skip) kept.push(line);
+    else if (trimmed || string) above = [];
+    else if (line.trim() || above.length) above.push(line);
+    for (const [quotes] of (string ? line : trimmed).matchAll(/"""|'''/g)) {
+      if (!string) string = quotes;
+      else if (string === quotes) string = '';
+    }
+  }
+  kept.push(...above);
   return kept.length ? `${kept.join('\n')}\n` : '';
 }
 
@@ -167,6 +184,8 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
   if (!/^https?:\/\//.test(registryUrl)) fail(`registry-url must start with https:// (got '${registryUrl}')`);
   // It ends up in environment files and in files whose fields a space separates.
   if (/\s/.test(registryUrl)) fail(`registry-url contains white space (got '${registryUrl}')`);
+  // The clients write a host in its ASCII form (xn--...), so the entries must too.
+  if (/[^\x00-\x7f]/.test(registryUrl)) fail(`registry-url must be ASCII (got '${registryUrl}')`);
   if (/[\r\n]/.test(token)) fail('the token contains a line break');
   // `false` never reaches this function -- the action skips the step -- so it is
   // not accepted here: a caller passing it is confused about what this does.
@@ -184,7 +203,7 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
   const tokenOnly = mode === 'token-only';
   // Without a trailing slash; the clients that want one add it.
   const url = layout === 'subdomain' ? base : `${base}/${ecosystem}`;
-  // On Windows only a few clients read HOME; go, npm, cargo and Python do not.
+  // On Windows npm and gem read HOME first (below); go, cargo and Python do not.
   const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir();
 
   CLIENTS[ecosystem]({
@@ -229,20 +248,24 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
  *
  * Clients read one file each and don't agree which when the name is _netrc or the
  * system is Windows. So the entry goes into the file the caller has, never into a
- * second one that would hide it, and NETRC names the file for the clients that
- * would not find it by themselves.
+ * second one that would hide it, and NETRC names the file unless every client
+ * finds the right one by itself. With both on Windows each client keeps its own.
  */
 function writeNetrc({ env, ecosystem, home, host, hostname, token, platform, setEnv }) {
   const go = ecosystem === 'go';
   const usual = path.join(home, '.netrc');
   const other = path.join(home, '_netrc');
   const order = go && platform === 'win32' ? [other, usual] : [usual, other];
-  const file = env.NETRC || order.find((candidate) => fs.existsSync(candidate)) || usual;
+  const present = order.filter((candidate) => fs.existsSync(candidate));
+  const file = env.NETRC || present[0] || usual;
   const names = go && host !== hostname ? [host, hostname] : [hostname];
   const ours = bytes(names.map((name) => `machine ${name} login token password ${token}\n`).join(''));
   const others = netrcWithout(readIfPresent(file), names);
   writePrivate(file, others ? `${ours}${others}\n` : ours);
-  if (!env.NETRC && (file !== usual || platform === 'win32')) setEnv('NETRC', file);
+  // A NETRC we see may be set for this step alone, and an empty one hides ~/.netrc
+  // from Python.
+  const found = present.length === 2 || (file === usual && platform !== 'win32');
+  if (env.NETRC !== undefined || !found) setEnv('NETRC', file);
 }
 
 const NEEDS_ARTIFY_TOKEN = 'requests to it carry ARTIFY_TOKEN, which token-only does not export; use export: false and read the `token` output';
@@ -370,7 +393,7 @@ const CLIENTS = {
     if (scope && !/^@./s.test(scope)) fail(`scope must look like @name (got '${scope}')`);
     const registry = `${scope ? `${scope}:` : ''}registry=${url}/`;
     // The file npm reads: actions/setup-node names another one, for example.
-    const file = env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || path.join(home, '.npmrc');
+    const file = env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || path.join(env.HOME || home, '.npmrc');
     writePrivate(file, endLine(readIfPresent(file)) + bytes(`${registry}\n//${url.replace(/^https?:\/\//, '')}/:_authToken=${token}\n`));
   },
 

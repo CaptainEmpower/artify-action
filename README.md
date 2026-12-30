@@ -56,8 +56,9 @@ For `npm`, "`~/.npmrc`" is the file that `NPM_CONFIG_USERCONFIG` names when it i
 set, as `actions/setup-node` does with its `registry-url`.
 
 For `go` and `conda`, "`~/.netrc`" is the file you already have: `$NETRC`, or
-`~/_netrc` when only that exists. The action exports `NETRC` when it isn't
-`~/.netrc`, and on Windows, so that the client finds it.
+`~/_netrc` when only that exists. With both on Windows, `go` uses `~/_netrc` and
+`conda` `~/.netrc`. The action exports `NETRC` where the client would not find the
+file by itself.
 
 `conan`, `docker`, `helm` and `nuget` (`dotnet`) run the client, so install it in
 an earlier step. Nothing else is needed on the runner: the action is JavaScript
