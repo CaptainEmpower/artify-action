@@ -100,6 +100,10 @@ jobs:
         with:
           ecosystem: go
           registry-url: https://go.example.invalid/acme
+      - uses: ./
+        with:
+          ecosystem: packagist
+          registry-url: https://packagist.example.invalid
       # A real client, which the hosted images have.
       - uses: ./
         if: ${{ !matrix.container }}
@@ -110,8 +114,9 @@ jobs:
         continue-on-error: true
         uses: ./
         with:
-          ecosystem: packagist
-          registry-url: https://packagist.example.invalid
+          ecosystem: huggingface
+          registry-url: https://huggingface.example.invalid
+          scopes: packages:read
       - name: The clients are configured with the token of the last step that ran
         env:
           REFUSED: ${{ steps.refused.outcome }}

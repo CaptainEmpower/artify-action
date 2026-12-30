@@ -10,8 +10,6 @@ export class InputError extends Error {
 
 /**
  * Inputs, by name in `env`:
- *   ECOSYSTEM    refused here, before a token is minted, when its registry does
- *                not take the kind of token asked for
  *   TOKEN_MODE   direct (default) | exchange
  *   SCOPES       optional, exchange only: scopes to request, separated by commas
  *                or white space, e.g. "packages:read". The endpoint may only
@@ -38,16 +36,6 @@ export function request(env) {
   }
   if (!['direct', 'exchange'].includes(mode)) {
     throw new InputError(`unknown token-mode '${mode}' (expected direct or exchange)`);
-  }
-
-  // These two registries look the credential up among their API keys and don't
-  // verify a GitHub OIDC token. An exchanged token is such a key, but packagist
-  // also wants a prefix that it doesn't have.
-  if (env.ECOSYSTEM === 'packagist') {
-    throw new InputError('the packagist registry does not take GitHub OIDC tokens or exchanged ones yet: use an Artify API key instead of this action');
-  }
-  if (env.ECOSYSTEM === 'huggingface' && mode === 'direct') {
-    throw new InputError('huggingface needs token-mode: exchange (its registry does not take the GitHub OIDC token itself)');
   }
 
   if (mode === 'direct') {

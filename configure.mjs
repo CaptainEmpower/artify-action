@@ -418,8 +418,7 @@ const CLIENTS = {
     setEnv('NuGetPackageSourceCredentials_artify', `Username=token;Password=${token};ValidAuthenticationTypes=Basic`);
   },
 
-  // request.mjs refuses this ecosystem until its registry takes these tokens. All
-  // environment, so token-only writes the same; composer.json names the
+  // All environment, so token-only writes the same; composer.json names the
   // repository. COMPOSER_AUTH holds the credentials for every host, so one that is
   // already set (a GitHub token, say) is added to. A bearer token for this host
   // would win over ours, so it is dropped.

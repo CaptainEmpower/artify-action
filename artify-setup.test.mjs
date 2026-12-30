@@ -585,16 +585,6 @@ test('request: refuses what it cannot ask for', () => {
   for (const SCOPES of [' ', ',', ' , \n']) exchange({ SCOPES }, /scopes names no scope/);
   for (const TTL_SECONDS of ['1h', '0', '0600', '-1', '1.5']) exchange({ TTL_SECONDS }, /no leading zero/);
 });
-test('request: refuses a token the registry does not take, before it is minted', () => {
-  assert.throws(() => request({ ECOSYSTEM: 'huggingface' }), /huggingface needs token-mode: exchange/);
-  request({ ECOSYSTEM: 'huggingface', TOKEN_MODE: 'exchange' });
-  request({ ECOSYSTEM: 'npm' });
-  for (const TOKEN_MODE of ['direct', 'exchange']) {
-    assert.throws(() => request({ ECOSYSTEM: 'packagist', TOKEN_MODE, EXPORT: 'false' }), /use an Artify API key/);
-  }
-  const [before] = read('action.yml').split(/\n {4}- id: token\n/);
-  assert.match(before, /\n {8}ECOSYSTEM: \$\{\{ inputs\.ecosystem \}\}\n/);
-});
 
 // The registry verifies CI tokens against this one audience (GITHUB_OIDC_AUDIENCE
 // in artify's registry-core, which pins the same literal in its own test). The

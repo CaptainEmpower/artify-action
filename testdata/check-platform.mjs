@@ -35,5 +35,8 @@ if (process.env.NUGET === 'true') {
   const name = Object.keys(process.env).find((key) => /^nugetpackagesourcecredentials_artify$/i.test(key));
   assert.ok(name?.endsWith('_artify') && process.env[name] === `Username=token;Password=${process.env.ARTIFY_TOKEN};ValidAuthenticationTypes=Basic`, 'no NuGet credential');
 }
-assert.equal(process.env.COMPOSER_AUTH, undefined);
+const composer = JSON.parse(process.env.COMPOSER_AUTH)['http-basic']['packagist.example.invalid'];
+assert.ok(composer.username === 'token' && new RegExp(`^${jwt}$`).test(composer.password), 'no Composer credential');
+// The step that request.mjs refuses, before a token is minted.
+assert.equal(process.env.HF_TOKEN, undefined, 'HF_TOKEN is exported');
 console.log(`configured on ${process.platform}`);
