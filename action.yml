@@ -9,7 +9,6 @@ inputs:
     description: >-
       Registry ecosystem: agent | ansible | cargo | cocoapods | conan | conda | docker | generic |
       go | helm | huggingface | maven | npm | nuget | packagist | pypi | rhub | rubygems | terraform.
-      packagist is refused for now: its registry does not take these tokens yet.
     required: true
   registry-url:
     description: >-
@@ -36,7 +35,7 @@ inputs:
     description: >-
       'direct' (default): use the GitHub OIDC JWT as the registry credential.
       'exchange': trade it for a short-lived OPAQUE registry token —
-      for CLIs that can't carry the JWT directly. huggingface needs it.
+      for CLIs that can't carry the JWT directly.
     required: false
     default: 'direct'
   exchange-url:
@@ -106,7 +105,6 @@ runs:
     - id: request
       uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
-        ECOSYSTEM: ${{ inputs.ecosystem }}
         TOKEN_MODE: ${{ inputs.token-mode }}
         SCOPES: ${{ inputs.scopes }}
         TTL_SECONDS: ${{ inputs.ttl-seconds }}

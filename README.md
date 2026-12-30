@@ -43,9 +43,9 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | conda     | `https://conda.artify.monster`  | `~/.netrc` (`0600`) and `ARTIFY_CONDA_CHANNEL`, for conda, mamba and micromamba |
 | go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`) and `GOPROXY=<registry-url>,https://proxy.golang.org,direct` |
 | helm      | `https://helm.artify.monster`   | `helm repo add artify`                                      |
-| huggingface | `https://huggingface.artify.monster` | `HF_ENDPOINT`, `HF_TOKEN`; needs `token-mode: exchange` |
+| huggingface | `https://huggingface.artify.monster` | `HF_ENDPOINT`, `HF_TOKEN`                            |
 | nuget     | `https://nuget.artify.monster/t/<tenant>` | source `artify` and its `NuGetPackageSourceCredentials_artify` |
-| packagist | `https://packagist.artify.monster` | **Refused for now**: its registry takes only API keys (see below) |
+| packagist | `https://packagist.artify.monster` | `COMPOSER_AUTH`, added to one that is already set           |
 | rhub      | `https://rhub.artify.monster`   | `ARTIFY_RHUB_URL`, `ARTIFY_RHUB_TOKEN`                      |
 | rubygems  | `https://rubygems.artify.monster` | `RUBYGEMS_HOST`, the host's key in `~/.gem/credentials` (`0600`; or in `~/.local/share/gem/credentials` when gem uses that), and Bundler's `BUNDLE_RUBYGEMS__ARTIFY__MONSTER` |
 | terraform | `https://terraform.artify.monster` | `TF_TOKEN_terraform_artify_monster`, for Terraform 1.2 and later and OpenTofu; no path in the URL, and no `layout: path-prefix` |
@@ -131,12 +131,16 @@ After the action has run with the ecosystem and `registry-url` of the table:
 
   # Hugging Face. Every request of the job then goes to Artify, which has no copy
   # of the public models. For one of those, set `HF_ENDPOINT: https://huggingface.co`
-  # and an empty `HF_TOKEN` on the step.
+  # and an empty `HF_TOKEN` on the step. Use `token-mode: exchange` for a long
+  # upload: the OIDC token ends after a few minutes, and the last request needs one.
   - run: hf download acme/my-model
 
   # NuGet. Map your packages to `artify` in nuget.config first (see below).
   - run: dotnet restore
   - run: dotnet nuget push out/*.nupkg --source artify
+
+  # Composer: composer.json has {"type": "composer", "url": "https://packagist.artify.monster"}
+  - run: composer install
 
   # R, which has no setting for a credential
   - shell: Rscript {0}
@@ -172,10 +176,6 @@ Package source mapping in `nuget.config` prevents that:
 When the repository has a `nuget.config`, `dotnet` adds the source to that file,
 so the checkout has a change. To avoid it, list a source named `artify` there
 yourself and use `export: token-only`.
-
-**Composer:** the packagist registry doesn't take GitHub OIDC tokens or exchanged
-ones yet, so the action refuses `packagist`. Until it does, use an Artify API key
-in `COMPOSER_AUTH`.
 
 ### Install with a read-only token, publish with a step-local one
 
@@ -287,7 +287,7 @@ below mention it: the action appends it only when `export` is the literal
 | `ansible` | `ANSIBLE_GALAXY_SERVER_*` unchanged — already all environment            |
 | `conda`   | `~/.netrc` and `ARTIFY_CONDA_CHANNEL` unchanged — no conda config is ever written |
 | `huggingface` | `HF_*` unchanged — already all environment                           |
-| `packagist` | **Refused for now** in every mode                                      |
+| `packagist` | `COMPOSER_AUTH` unchanged — already all environment                    |
 | `rhub`    | `ARTIFY_RHUB_*` unchanged — already all environment                      |
 | `rubygems` | Unchanged — no client config is ever written                             |
 | `terraform` | `TF_TOKEN_*` unchanged — already all environment                       |
@@ -319,7 +319,7 @@ For a deployment that serves every ecosystem under one base URL instead
 | `layout`       | no       | `subdomain`              | `subdomain` \| `path-prefix` (see above)                        |
 | `audience`     | no       | `https://artify.monster` | Must match the audience the registry accepts                   |
 | `scope`        | no       | —                        | npm scope (e.g. `@acme`) for a scoped registry                 |
-| `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque registry token); `huggingface` needs `exchange` |
+| `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque registry token) |
 | `exchange-url` | no       | `/-/oidc/token` on the host of `registry-url` | Override for `layout: path-prefix` or other routing       |
 | `scopes`       | no       | — (binding's full grant) | Exchange only. Comma- or space-separated, e.g. `packages:read` |
 | `ttl-seconds`  | no       | — (server default)       | Exchange only. A positive whole number of seconds with no leading zero; the server may cap it |
