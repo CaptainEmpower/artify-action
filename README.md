@@ -38,6 +38,32 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | maven     | `https://maven.artify.monster`  | `ARTIFY_MAVEN_URL=https://maven.artify.monster/`            |
 | docker    | the registry host               | `docker login <host>`                                       |
 | generic   | any base URL                    | `ARTIFY_REGISTRY_URL`                                       |
+| ansible   | `https://ansible.artify.monster/t/<tenant>` | `ANSIBLE_GALAXY_SERVER_LIST=artify` and that server's URL and token |
+| conan     | `https://conan.artify.monster`  | remote `artify`, placed first, and its `CONAN_LOGIN_USERNAME_ARTIFY`, `CONAN_PASSWORD_ARTIFY` |
+| conda     | `https://conda.artify.monster`  | `~/.netrc` (`0600`) and `ARTIFY_CONDA_CHANNEL`, for conda, mamba and micromamba |
+| go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`) and `GOPROXY=<registry-url>,https://proxy.golang.org,direct` |
+| helm      | `https://helm.artify.monster`   | `helm repo add artify`                                      |
+| huggingface | `https://huggingface.artify.monster` | `HF_ENDPOINT`, `HF_TOKEN`; needs `token-mode: exchange` |
+| nuget     | `https://nuget.artify.monster/t/<tenant>` | source `artify` and its `NuGetPackageSourceCredentials_artify` |
+| packagist | `https://packagist.artify.monster` | **Refused for now**: its registry takes only API keys (see below) |
+| rhub      | `https://rhub.artify.monster`   | `ARTIFY_RHUB_URL`, `ARTIFY_RHUB_TOKEN`                      |
+| rubygems  | `https://rubygems.artify.monster` | `RUBYGEMS_HOST`, the host's key in `~/.gem/credentials` (`0600`; or in `~/.local/share/gem/credentials` when gem uses that), and Bundler's `BUNDLE_RUBYGEMS__ARTIFY__MONSTER` |
+| terraform | `https://terraform.artify.monster` | `TF_TOKEN_terraform_artify_monster`, for Terraform 1.2 and later and OpenTofu; no path in the URL, and no `layout: path-prefix` |
+| cocoapods | `https://cocoapods.artify.monster` | `ARTIFY_COCOAPODS_URL`                                   |
+| agent     | `https://agents.artify.monster/t/<tenant>` | `ARTIFY_AGENT_URL`                               |
+
+For `npm`, "`~/.npmrc`" is the file that `NPM_CONFIG_USERCONFIG` names when it is
+set, as `actions/setup-node` does with its `registry-url`.
+
+For `go` and `conda`, "`~/.netrc`" is the file you already have: `$NETRC`, or
+`~/_netrc` when only that exists. With both on Windows, `go` uses `~/_netrc` and
+`conda` `~/.netrc`. The action exports `NETRC` where the client would not find the
+file by itself.
+
+`conan`, `docker`, `helm` and `nuget` (`dotnet`) run the client, so install it in
+an earlier step. Nothing else is needed on the runner: the action is JavaScript
+that runs in the runner's own Node, on Linux, macOS and Windows, and in
+containers without a shell such as bash.
 
 ```yaml
 permissions:
@@ -70,6 +96,86 @@ steps:
       registry-url: https://cargo.artify.monster
   - run: cargo publish --registry artify
 ```
+
+### The other registries
+
+After the action has run with the ecosystem and `registry-url` of the table:
+
+```yaml
+  # Ansible. `artify` is the only server, so a public collection cannot replace
+  # yours; turn on the Galaxy mirror in Artify for public collections. Public
+  # roles need `--server https://galaxy.ansible.com`.
+  - run: ansible-galaxy collection install acme.base
+  - run: ansible-galaxy collection publish acme-base-1.0.0.tar.gz
+
+  # Conan (`profile detect` is for a runner that has no default profile yet)
+  - run: conan profile detect --exist-ok
+  - run: conan install . --build=missing
+  - run: conan upload my-pkg/1.0.0 -r artify --confirm
+
+  # Conda (or mamba, micromamba)
+  - run: conda install -y -c "$ARTIFY_CONDA_CHANNEL" my-pkg
+  - run: curl -fsS --netrc-file "${NETRC:-$HOME/.netrc}" -F package=@my-pkg-1.0.0-0.conda "$ARTIFY_CONDA_CHANNEL/upload"
+
+  # Go. Name your private modules in GONOSUMDB: go otherwise asks the public
+  # checksum database for them, which gives it their names and fails.
+  - run: go mod download
+    env:
+      GONOSUMDB: example.com/acme/*
+
+  # Helm
+  - run: helm install my-release artify/my-chart
+  - run: |
+      printf 'Authorization: Bearer %s\n' "$ARTIFY_TOKEN" |
+        curl -fsS -H @- -F chart=@my-chart-1.0.0.tgz https://helm.artify.monster/api/charts
+
+  # Hugging Face. Every request of the job then goes to Artify, which has no copy
+  # of the public models. For one of those, set `HF_ENDPOINT: https://huggingface.co`
+  # and an empty `HF_TOKEN` on the step.
+  - run: hf download acme/my-model
+
+  # NuGet. Map your packages to `artify` in nuget.config first (see below).
+  - run: dotnet restore
+  - run: dotnet nuget push out/*.nupkg --source artify
+
+  # R, which has no setting for a credential
+  - shell: Rscript {0}
+    run: |
+      install.packages("mypkg", repos = Sys.getenv("ARTIFY_RHUB_URL"),
+        headers = c(Authorization = paste("Bearer", Sys.getenv("ARTIFY_RHUB_TOKEN"))))
+
+  # RubyGems: the Gemfile has `source "https://rubygems.artify.monster"`.
+  # Always push with --host: a gemspec's `allowed_push_host` otherwise decides
+  # where the gem goes, and with --host gem refuses one that names another host.
+  - run: bundle install
+  - run: gem push my-gem-1.0.0.gem --host "$RUBYGEMS_HOST"
+
+  # Terraform, OpenTofu: source = "terraform.artify.monster/<namespace>/<name>/<provider>"
+  - run: terraform init
+```
+
+`cocoapods` and `agent` are HTTP only: send `Authorization: Bearer $ARTIFY_TOKEN`
+to `$ARTIFY_COCOAPODS_URL` or `$ARTIFY_AGENT_URL`. The registry has no index that
+`pod install` can read, so `pod` itself cannot use it.
+
+**NuGet** has no order of sources. If nuget.org is a source as well, a public
+package with the name of yours and a higher version can be installed instead.
+Package source mapping in `nuget.config` prevents that:
+
+```xml
+<packageSourceMapping>
+  <packageSource key="artify"><package pattern="Acme.*" /></packageSource>
+  <packageSource key="nuget.org"><package pattern="*" /></packageSource>
+</packageSourceMapping>
+```
+
+When the repository has a `nuget.config`, `dotnet` adds the source to that file,
+so the checkout has a change. To avoid it, list a source named `artify` there
+yourself and use `export: token-only`.
+
+**Composer:** the packagist registry doesn't take GitHub OIDC tokens or exchanged
+ones yet, so the action refuses `packagist`. Until it does, use an Artify API key
+in `COMPOSER_AUTH`.
 
 ### Install with a read-only token, publish with a step-local one
 
@@ -118,8 +224,8 @@ being in every step's environment, and in package scripts, by default.
 `export: false` hands back only the `token` output, so a job that wants the
 credential configured for later steps has to wire it up itself. `export: token-only`
 does that for you: it writes only the credential (`$CARGO_HOME/credentials.toml`
-plus the static `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS` for cargo; env vars
-for pypi and maven), writes no client config file (`config.toml`), runs no CLI
+plus the static `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS` for cargo; `~/.netrc`
+for go and conda; `~/.gem/credentials` for rubygems; env vars for the others), writes no client config file (`config.toml`), runs no CLI
 login, and does not export the generic `ARTIFY_TOKEN`.
 
 Use it when the repository owns its client config. A cargo workspace that
@@ -142,7 +248,7 @@ not cache or hash `credentials.toml`, and a later publish step's step-local
 `docker buildx --secret` or `curl`) should read `steps.<id>.outputs.token`.
 
 > **On-disk lifecycle note:** because this is a composite action (no `post`
-> hook), `$CARGO_HOME/credentials.toml` (and `~/.npmrc` / Docker config)
+> hook), `$CARGO_HOME/credentials.toml` (and `~/.npmrc`, `~/.netrc`, `~/.gem/credentials`, or the files used in their place, Docker or Helm config)
 > remains on disk until the runner exits or the token expires. Never cache
 > `$CARGO_HOME` / `~/.cargo` wholesale with `actions/cache` (use
 > `Swatinem/rust-cache`, which excludes `credentials.toml`), and on
@@ -175,10 +281,23 @@ below mention it: the action appends it only when `export` is the literal
 | `pypi`    | `TWINE_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
 | `maven`   | `ARTIFY_MAVEN_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
 | `npm`     | **Refused** — the credential lives inside `~/.npmrc` alongside registry config |
+| `go`      | `~/.netrc` only; no `GOPROXY`                                            |
+| `conan`   | `CONAN_*_ARTIFY` only; no remote, so yours has to be named `artify`      |
+| `nuget`   | `NuGetPackageSourceCredentials_artify` only; no source, so yours has to be named `artify` |
+| `ansible` | `ANSIBLE_GALAXY_SERVER_*` unchanged — already all environment            |
+| `conda`   | `~/.netrc` and `ARTIFY_CONDA_CHANNEL` unchanged — no conda config is ever written |
+| `huggingface` | `HF_*` unchanged — already all environment                           |
+| `packagist` | **Refused for now** in every mode                                      |
+| `rhub`    | `ARTIFY_RHUB_*` unchanged — already all environment                      |
+| `rubygems` | Unchanged — no client config is ever written                             |
+| `terraform` | `TF_TOKEN_*` unchanged — already all environment                       |
 | `docker`  | **Refused** — the credential is a CLI login                               |
+| `helm`    | **Refused** — the credential lives in Helm's `repositories.yaml` beside the repository |
+| `agent`   | **Refused** — as `generic`                                               |
+| `cocoapods` | **Refused** — as `generic`                                             |
 | `generic` | **Refused** — its only credential is `ARTIFY_TOKEN`, which this mode withholds |
 
-The three refusals fail the step rather than exporting nothing, so a workflow
+The refusals fail the step rather than exporting nothing, so a workflow
 cannot look configured and then 401 at the registry. For those, use
 `export: false` and write the credential yourself from the `token` output.
 
@@ -189,34 +308,33 @@ the action would otherwise write (and the generic `ARTIFY_TOKEN`).
 
 For a deployment that serves every ecosystem under one base URL instead
 (tenant routes such as `/t/<tenant>/<ecosystem>/*`), pass that base with
-`layout: path-prefix`; the action then appends `/npm/`, `/pypi/`, `/cargo/` or
-`/maven/`. Set `exchange-url` explicitly in that layout.
+`layout: path-prefix`; the action then appends `/npm/`, `/pypi/` and so on (not for `terraform`, which can't use a path). Set `exchange-url` explicitly in that layout.
 
 ## Inputs
 
 | Input          | Required | Default                  | Notes                                                          |
 | -------------- | -------- | ------------------------ | -------------------------------------------------------------- |
-| `ecosystem`    | yes      | —                        | `npm` \| `pypi` \| `cargo` \| `maven` \| `docker` \| `generic` |
-| `registry-url` | yes      | —                        | The ecosystem's host, e.g. `https://npm.artify.monster`        |
+| `ecosystem`    | yes      | —                        | One from the table under [Usage](#usage)                       |
+| `registry-url` | yes      | —                        | The ecosystem's host, e.g. `https://npm.artify.monster`; `ansible` and `go` need the tenant in it, `terraform` takes no path |
 | `layout`       | no       | `subdomain`              | `subdomain` \| `path-prefix` (see above)                        |
 | `audience`     | no       | `https://artify.monster` | Must match the audience the registry accepts                   |
 | `scope`        | no       | —                        | npm scope (e.g. `@acme`) for a scoped registry                 |
-| `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque registry token)        |
-| `exchange-url` | no       | `<registry-url>/-/oidc/token` | Override for `layout: path-prefix` or other routing       |
+| `token-mode`   | no       | `direct`                 | `direct` (the JWT) \| `exchange` (opaque registry token); `huggingface` needs `exchange` |
+| `exchange-url` | no       | `/-/oidc/token` on the host of `registry-url` | Override for `layout: path-prefix` or other routing       |
 | `scopes`       | no       | — (binding's full grant) | Exchange only. Comma- or space-separated, e.g. `packages:read` |
 | `ttl-seconds`  | no       | — (server default)       | Exchange only. A positive whole number of seconds with no leading zero; the server may cap it |
-| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config, `token` output only; `token-only`: credential only (`credentials.toml` for cargo, env vars for pypi/maven), no client config (see above) |
+| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config, `token` output only; `token-only`: credential only (`credentials.toml` for cargo, `~/.netrc` for go and conda, `~/.gem/credentials` for rubygems, env vars for the others), no client config (see above) |
 | `cargo-registry-name` | no | `artify`               | `[registries.<name>]` in `$CARGO_HOME/config.toml` and `$CARGO_HOME/credentials.toml` |
 
 `scopes` or `ttl-seconds` with `token-mode: direct` is an error: the OIDC JWT
 cannot be narrowed, so a request for less must not quietly get more.
 
-The configuration step lives in `configure.sh`. The token inputs (`token-mode`,
-`scopes`, `ttl-seconds`, `export`) are validated in `request.sh` before anything
+The configuration step lives in `configure.mjs`. The token inputs (`token-mode`,
+`scopes`, `ttl-seconds`, `export`) are validated in `request.mjs` before anything
 is minted; client inputs such as `cargo-registry-name` are checked by
-`configure.sh`, which runs when `export` is true or `token-only`. With
+`configure.mjs`, which runs when `export` is true or `token-only`. With
 `export: false` the action configures no client, so those inputs are neither
-used nor checked. `test.sh` checks what each one writes for every ecosystem, layout
+used nor checked. `artify-setup.test.mjs` checks what each one writes for every ecosystem, layout
 and token input (`just test`, and CI on every push and pull request).
 
 ## Attach an SBOM after publishing
@@ -651,7 +769,7 @@ ecosystems.
 ## Exchange contract
 
 With `token-mode: exchange` the action calls the registry's token endpoint
-(`<registry-url>/-/oidc/token` by default, or `exchange-url`):
+(`/-/oidc/token` on the host of `registry-url` by default, or `exchange-url`):
 
 - **Request:** `POST`, `Authorization: Bearer <GitHub OIDC JWT>`,
   `Content-Type: application/json`, body `{"scopes": [...], "ttl_seconds": N}`.
@@ -675,15 +793,16 @@ registry side needs a matching release of this action.
 ## Development
 
 ```bash
-just test   # or: bash test.sh
+just test   # or: node --test artify-setup.test.mjs exchange.test.js attest.test.js
 ```
 
-`test.sh` needs bash, coreutils, grep, awk and node. It checks the exchange body
-`request.sh` builds and the files and environment `configure.sh` writes, for
-every ecosystem, layout and token input, and runs `exchange.test.js`, which drives
+The tests need only Node. `artify-setup.test.mjs` checks the exchange body
+`request.mjs` builds and the files and environment `configure.mjs` writes, for
+every ecosystem, layout and token input. `exchange.test.js` drives
 `exchange.js` (the exchange and its retry) against a scripted registry with no
-network and no real waiting. It also runs `attest.test.js`, which tests the attest
-action, VEX documents included, with stand-in generators and a scripted store. CI's `smoke` and
+network and no real waiting. `attest.test.js` tests the attest
+action, VEX documents included, with stand-in generators and a scripted store. CI's `platforms` job runs the root
+action on Linux, macOS, Windows and in a container without bash. Its `smoke` and
 `attest-smoke` jobs run the two actions themselves (`uses: ./`, `uses: ./attest`)
 against `testdata/smoke-server.js`, a local stub that refuses once with a `429`;
 `attest-smoke` uses the real, pinned generators. `sign-smoke` runs `sign-vex`
