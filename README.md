@@ -273,8 +273,8 @@ For a cargo workspace, name the crates you published. One step covers them all:
 For npm and Python, one step covers one package: point `working-directory` at it,
 and use one step per package in a monorepo.
 
-A Python package needs a `uv.lock`, and its name and version in `[project]` of
-`pyproject.toml`:
+A Python package needs a lockfile (`uv.lock`, `poetry.lock`, `pdm.lock`,
+`Pipfile.lock` or `pylock.toml`), and its name and version in `pyproject.toml`:
 
 ```yaml
   - run: uv build && uvx twine upload dist/*   # uv publish ignores TWINE_*, and would go to pypi.org
@@ -285,10 +285,21 @@ A Python package needs a `uv.lock`, and its name and version in `[project]` of
 ```
 
 The SBOM is about every file that the version has when it is attached, so put
-this step after the last upload. Passwords and queries in the URLs of `uv.lock`
-are left out of it. If the build sets the version (`dynamic`), or `[project]`
-has no name and version, pass your own SBOM as `sbom-files`; for another
-lockfile, as `sbom-file`. Signing and VEX documents are for
+this step after the last upload. Passwords and queries in the URLs of a lockfile
+are left out of it. If the build sets the version (`dynamic`), or
+`pyproject.toml` has no name and version, pass your own SBOM as `sbom-files`.
+
+A project with more than one of these lockfiles has to say which one counts, with
+`lockfile`. So does one that has only a requirements file, because such a file is
+often a list of tools:
+
+```yaml
+      lockfile: requirements.txt
+```
+
+It has to pin every package that gets installed, also indirectly
+(`name==version` on each line), as `pip-compile`, `uv pip compile` and
+`pip freeze` write it. A range fails the SBOM. Signing and VEX documents are for
 npm and cargo only.
 
 | Input | Default | Notes |
@@ -301,6 +312,7 @@ npm and cargo only.
 | `sbom` | `true` | `false` attaches no SBOM |
 | `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
 | `sbom-files` | — | Attach SBOMs made elsewhere to versions already published (see below) |
+| `lockfile` | the project's only one | pypi only: the lockfile to generate the SBOM from. Needed for a requirements file |
 | `provenance-bundle` | — | Attach a Sigstore bundle (see below) |
 | `sign-provenance-files` | — | The published files: signs provenance for them, publicly and permanently, and attaches it (see below) |
 | `vex-files` | — | Attach OpenVEX documents: one file or directory per line (see below) |
@@ -329,9 +341,15 @@ commit gives the same SBOM, so running the step again adds nothing.
 | `package-lock.json`, `npm-shrinkwrap.json` | npm's own `npm sbom` | |
 | `pnpm-lock.yaml` | pnpm's own `pnpm sbom` | includes the workspace packages yours depends on |
 | `Cargo.lock` | `cargo-cyclonedx` | dependencies for every platform. Build dependencies are listed with scope `excluded`. Default features. Linux and macOS runners |
-| `uv.lock` | `uv export` | dependencies for every platform and Python version, without extras. The lockfile is read as it is, offline: run `uv lock --check` before the build to be sure that it matches `pyproject.toml`. A workspace package yours depends on is listed without a package URL. Linux and macOS runners |
+| `uv.lock` | `uv export` | dependencies for every platform and Python version, without extras. Read offline. A workspace package yours depends on is listed without a package URL. Linux and macOS runners |
+| `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pylock.toml` | this action | dependencies for every platform, without extras and development groups. One from git, a URL or a path is listed without a package URL. PDM's and pip's files do not always say which index a package is from |
+| a requirements file | this action | what the file and those it includes with `-r` list. Without hashes nothing says that the list is whole, so the SBOM marks it as unknown and the step warns |
 
-For yarn, bun, Poetry, Windows runners with pnpm, cargo or uv, or a package built in a
+A Python lockfile that lacks a package `pyproject.toml` requires fails the SBOM. A
+changed version range is not noticed, so check the lockfile before the build
+(`uv lock --check`, `poetry check --lock`, `pdm lock --check`).
+
+For yarn, bun, Windows runners with pnpm, cargo or uv, or a package built in a
 directory the lockfile does not know (`dist/`), pass `sbom-file`.
 
 **What the generator can see.** The generators are pinned to a version and a hash

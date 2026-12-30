@@ -1,4 +1,4 @@
-// The SBOM generators and cosign, each pinned to one version and the hash of its download.
+// The SBOM generators, a TOML parser and cosign, each pinned to one version and the hash of its download.
 // They are downloaded and unpacked, never installed: no package manager, no
 // install script and no dependency resolution runs. To update one, change its
 // version and every hash with it (npm: `npm view <pkg>@<version> dist.integrity`;
@@ -46,6 +46,14 @@ const npm = {
 
 // Keyed by <platform>-<arch>, with -musl for a musl libc.
 const TOOLS = {
+  // A library: reads the TOML lockfiles of Python projects.
+  'smol-toml': {
+    any: {
+      url: 'https://registry.npmjs.org/smol-toml/-/smol-toml-1.9.1.tgz',
+      integrity: 'sha512-j7WyPdf0CJoutMzMoPLF/bVXHtKZIT9Rb4eGeEbWw8X2t5oirjPgpL+OpaENZrILYaXqYwnVH+qgUwVbl+pUJQ==',
+      bin: 'package/dist/index.cjs',
+    },
+  },
   npm: { any: npm },
   pnpm: {
     'linux-x64': pnpm('linux-x64', 'WMPwIwsKex7d1yHcJt+cbaDV3cgqG26kVf3+0D4lk0UbjdPwi2OpTh2lj7XaeC9yLvcY4ymwwDaK6P+TLrP5aQ=='),

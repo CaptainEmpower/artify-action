@@ -15,7 +15,9 @@ const { execFileSync } = require('node:child_process');
 const { run: planRun, plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
 const { fetchTool, TOOLS } = require('./attest/tools.js');
-const { normalizeVersion, pypiSubject } = require('./attest/pypi.js');
+const { pypiSubject } = require('./attest/pypi.js');
+const { normalizeVersion } = require('./attest/pypi-names.js');
+const { installed } = require('./attest/python-locks.js');
 const { prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
 const SECRET = 'publish-token-1f9c';
@@ -49,7 +51,15 @@ function fakeTool(dir, { bom, fail, cargoCrates }) {
     if (crates) for (const c of crates) fs.writeFileSync(c.dir + '/' + name + '.json', JSON.stringify(c.bom));
     else console.log(${JSON.stringify(JSON.stringify(bom ?? null))});`);
   fs.chmodSync(script, 0o755);
-  return { fetchTool: async () => script, seen: () => JSON.parse(fs.readFileSync(seen, 'utf8')) };
+  // Stands in for smol-toml: a fixture says in a comment what it parses to, or has just a name and version.
+  const toml = path.join(dir, 'toml.cjs');
+  fs.writeFileSync(toml, `exports.parse = (text) => {
+    if (JSON.stringify(process.env).includes('${SECRET}')) throw new Error('the parser saw the token');
+    const said = text.split('#JSON ')[1];
+    const field = (key) => (new RegExp('^' + key + ' = ["\\'](.*?)["\\']', 'm').exec(text) ?? [])[1];
+    return said ? JSON.parse(said) : { project: { name: field('name'), version: field('version') } };
+  };`);
+  return { fetchTool: async (name) => (name === 'smol-toml' ? toml : script), seen: () => JSON.parse(fs.readFileSync(seen, 'utf8')) };
 }
 
 const component = (name, version) => ({ 'bom-ref': `${name}@${version}`, name: name.split('/').pop(), version, purl: `pkg:npm/${name.replace('@', '%40')}@${version}`, scope: 'required' });
@@ -656,7 +666,7 @@ const cases = {
     assert.deepEqual(r.subjects[0].documents, []);
   },
 
-  async 'a Python project is planned under the name and version the store knows, from uv.lock alone'() {
+  async 'a Python project is planned under the name and version the store knows, from uv.lock'() {
     const above = sandbox();
     const root = write(path.join(above, 'ws'), {
       'uv.lock': '', 'pkgs/a/pyproject.toml': '# x\n[project]  # y\nversion = \'1.0.0-beta1\'\nname = "Acme.-Py_x" # z\ndependencies = [\n  # why\n  "six",\n]\n[tool.x]\nname = "no"\n',
@@ -679,10 +689,10 @@ const cases = {
     // uv leaves out what no supported Python needs, so none can be right.
     assert.deepEqual((await go({ ...bom, components: [] })).problems, []);
     fs.rmSync(path.join(root, 'uv.lock'));
-    assert.match((await go()).problems[0], /no uv\.lock.*sbom-file/);
+    assert.match((await go()).problems[0], /no lockfile in .*lockfile.*sbom-file/);
     // One above the workspace is another project's.
     write(above, { 'uv.lock': '' });
-    assert.match((await go()).problems[0], /no uv\.lock/);
+    assert.match((await go()).problems[0], /no lockfile in/);
   },
 
   async 'a password or signed query in uv.lock does not reach the SBOM'() {
@@ -733,10 +743,127 @@ const cases = {
     assert.equal((await go([{ status: 403, body: {} }])).urls.length, 1);
   },
 
+  async 'every Python lockfile gives what a plain install needs'() {
+    const manifest = { project: { name: 'acme', version: '1.0', dependencies: ['Requests[socks]>=2', "colorama; sys_platform == 'win32'"] } };
+    const pyproject = (m = manifest) => `[project]\nname = "acme"\nversion = "1.0"\n#JSON ${JSON.stringify(m)}`;
+    const toml = (data) => `#JSON ${JSON.stringify(data)}`;
+    const go = async (files, { lockfile = '', ecosystem = 'pypi', m } = {}) => {
+      const warnings = [];
+      const root = write(sandbox(), { 'pyproject.toml': pyproject(m), ...files });
+      const r = await withEnv(CREDENTIALS, () => planned(root, { ecosystem, lockfile }, { warn: (w) => warnings.push(w) }));
+      const bom = r.problems.length === 0 ? r.document() : {};
+      return { problem: r.problems[0], purls: bom.components?.map((c) => c.purl ?? c['bom-ref']), bom, warnings };
+    };
+    const all = ['pkg:pypi/pysocks@1.7.1', 'pkg:pypi/requests@2.32.3', 'pkg:pypi/six@1.17.0?repository_url=https%3A%2F%2Fpypi.example%2Fsimple'];
+    const secret = `https://u:${SECRET}@pypi.example/simple`;
+    const main = { optional: false, groups: ['main'] };
+    const poetry = (over = {}) => ({ package: [
+      { name: 'requests', version: '2.32.3', ...main, dependencies: { PySocks: { version: '*', optional: true }, nose: { version: '*', optional: true }, six: '*' }, extras: { socks: ['PySocks (>=1.5.6)'], other: ['nose'] }, ...over },
+      { name: 'PySocks', version: '1.7.1', ...main, ...over },
+      { name: 'six', version: '1.17.0', ...main, source: { type: 'legacy', url: secret, reference: 'x' }, ...over },
+      { name: 'nose', version: '1', optional: true, groups: ['main'], ...over },
+      { name: 'pytest', version: '8.0', optional: false, groups: ['dev'], ...over },
+    ] });
+    const pin = { requests: '2.32.3', PySocks: '1.7.1' };
+    const table = {
+      'poetry.lock': toml(poetry()),
+      // Poetry 1 names no groups.
+      'poetry.lock ': toml(poetry({ groups: undefined })),
+      'pdm.lock': toml({ package: [
+        ...Object.entries(pin).map(([name, version]) => ({ name, version, groups: ['default', 'dev'] })),
+        { name: 'requests', version: '2.32.3', extras: ['socks'], groups: ['default'] },
+        { name: 'six', version: '1.17.0', groups: ['default'] }, { name: 'pytest', version: '8.0', groups: ['dev'] },
+      ] }),
+      'Pipfile.lock': JSON.stringify({
+        _meta: { sources: [{ name: 'pypi', url: 'https://pypi.org/simple' }, { name: 'x', url: secret }] },
+        default: { requests: { version: '==2.32.3', index: 'pypi' }, pysocks: { version: '==1.7.1' }, six: { version: '==1.17.0', index: 'x' } },
+        develop: { pytest: { version: '==8.0' } },
+      }),
+      'pylock.toml': toml({ 'lock-version': '1.0', 'default-groups': ['default'], packages: [
+        { name: 'requests', version: '2.32.3', marker: '"default" in dependency_groups', index: 'https://pypi.org/simple' },
+        { name: 'pysocks', version: '1.7.1', marker: 'python_version >= "3.10"' }, { name: 'six', version: '1.17.0', index: secret },
+        { name: 'pytest', version: '8.0', marker: '"dev" in dependency_groups' }, { name: 'nose', version: '1', marker: '"x" in extras' },
+      ] }),
+    };
+    for (const [file, text] of Object.entries(table)) {
+      const r = await go({ [file.trim()]: text });
+      assert.equal(r.problem, undefined, file);
+      assert.deepEqual(r.purls, file === 'pdm.lock' ? [...all.slice(0, 2), 'pkg:pypi/six@1.17.0'] : all, file);
+      assert.doesNotMatch(JSON.stringify(r.bom), new RegExp(SECRET));
+      assert.equal(r.bom.compositions, undefined);
+      assert.equal(r.bom.metadata.component.purl, 'pkg:pypi/acme@1.0');
+    }
+
+    // Poetry 1's own table, and an extra that only another package asks for.
+    const old = { tool: { poetry: { name: 'acme', version: '1.0', dependencies: { python: '^3.10', http: '^1', nose: { version: '1', optional: true } } } } };
+    const chained = poetry({ groups: undefined });
+    chained.package.push({ name: 'http', version: '1.0', dependencies: { requests: { version: '*', extras: ['socks'] } } });
+    assert.deepEqual((await go({ 'poetry.lock': toml(chained) }, { m: old })).purls, ['pkg:pypi/http@1.0', ...all]);
+    old.tool.poetry.dependencies = { requests: { version: '^2', extras: ['socks'] } };
+    assert.deepEqual((await go({ 'poetry.lock': table['poetry.lock '] }, { m: old })).purls, all);
+
+    // A source other than an index is listed, without a package URL.
+    const git = await go({ 'poetry.lock': toml({ package: [{ name: 'requests', version: '2.32.3', ...main, source: { type: 'git', url: secret } }] }) });
+    assert.deepEqual(git.purls, ['requests@2.32.3']);
+
+    // Asserted, not guessed: which lockfile counts, and that a requirements file is one.
+    assert.match((await go({ 'poetry.lock': table['poetry.lock'], 'uv.lock': '' })).problem, /has uv\.lock and poetry\.lock; say which/);
+    assert.deepEqual((await go({ 'poetry.lock': table['poetry.lock'], 'uv.lock': '' }, { lockfile: 'poetry.lock' })).purls, all);
+    assert.match((await go({ 'requirements.txt': 'requests==1' })).problem, /no lockfile in/);
+    assert.match((await go({ 'yarn.lock': '' }, { lockfile: 'yarn.lock' })).problem, /none that this action reads/);
+    assert.match((await go({}, { lockfile: 'gone.txt' })).problem, /does not exist/);
+    assert.match((await go({}, { lockfile: '/etc/hosts.txt/../hosts' })).problem, /does not exist|outside/);
+    await assert.rejects(go({}, { lockfile: 'x', ecosystem: 'npm' }), /lockfile says what to generate/);
+
+    // Behind the manifest.
+    const more = { project: { ...manifest.project, dependencies: ['requests', 'Flask_X>=1', "tomli; python_version < '3.11'"] } };
+    assert.match((await go({ 'poetry.lock': table['poetry.lock'] }, { m: more })).problem, /poetry\.lock does not list flask-x, which pyproject\.toml requires/);
+    assert.match((await go({ 'pdm.lock': table['pdm.lock'] }, { m: { project: { name: 'acme', version: '2.0' } } })).problem, /is about acme@2\.0, not acme@1\.0/);
+  },
+
+  async 'a requirements file has to pin every line'() {
+    const go = async (files) => {
+      const warnings = [];
+      const root = write(sandbox(), { 'pyproject.toml': '[project]\nname = "acme"\nversion = "1.0"\n', ...files });
+      const r = await planned(root, { ecosystem: 'pypi', lockfile: 'req/r.txt' }, { warn: (w) => warnings.push(w) });
+      return { problem: r.problems[0], warnings, bom: r.problems.length === 0 ? r.document() : {} };
+    };
+    const names = (r) => r.bom.components.map((c) => c['bom-ref'].replace('pkg:pypi/', ''));
+    const hash = `--hash=sha256:${'a'.repeat(64)}`;
+    const whole = await go({
+      'req/r.txt': `# top\n--index-url https://u:${SECRET}@pypi.example/simple\n-r more.txt\n-e .\nSix==1.17.0 \\\n    ${hash} \\\n    ${hash}\n    # via x\n`,
+      'req/more.txt': `-r r.txt\nzope.interface[x]===7.0 ; python_version >= "3.8" ${hash}  # why\n`,
+    });
+    assert.equal(whole.problem, undefined);
+    assert.deepEqual(names(whole), ['six', 'zope-interface'].map((n, i) => `${n}@${['1.17.0', '7.0'][i]}?repository_url=https%3A%2F%2Fpypi.example%2Fsimple`));
+    assert.deepEqual([whole.warnings, whole.bom.compositions], [[], undefined]);
+
+    const loose = await go({ 'req/r.txt': 'six==1.17.0\nmine @ https://x.example/mine.whl\n' });
+    assert.deepEqual(names(loose), ['mine@source', 'six@1.17.0']);
+    assert.equal(loose.bom.compositions[0].aggregate, 'unknown');
+    assert.match(loose.warnings[0], /no hashes/);
+
+    for (const line of ['six', 'six>=1', 'six==1.*', 'six==1,!=1.1', 'six~=1.0', './local', '-e git+https://x.example/a', 'https://x.example/a.whl']) {
+      assert.match((await go({ 'req/r.txt': `idna==3.7\n${line}\n` })).problem ?? 'accepted', /does not name one version|names no version/, line);
+    }
+    assert.match((await go({ 'req/r.txt': '-r ../../../../../../../../etc/passwd\n' })).problem, /outside the workspace/);
+  },
+
+  'a marker decides only groups and extras'() {
+    const table = [
+      ['"dev" in dependency_groups', false], ["'default' in dependency_groups and python_version < '3.9'", true],
+      ['"dev" in dependency_groups or "default" in dependency_groups', true], ['"x" in extras', false], ['"x" not in extras', true],
+      ['("x" in extras or "dev" in dependency_groups) and os_name == "nt"', false], ['sys_platform == "win32"', true], ["'linux' in sys_platform", true],
+      ['extra == "x"', false],
+    ];
+    for (const [marker, expected] of table) assert.equal(installed(marker, ['default']), expected, marker);
+    for (const marker of ['(os_name == "nt"', 'os_name', '"a" == "b" "c"', '']) assert.throws(() => installed(marker, []), /cannot read the marker/, marker);
+  },
+
   async 'a Python project that does not say its name and version is refused'() {
     const table = [
       ['[project]\nname = "a"\ndynamic = ["version"]\n[tool.x]\nversion = "1"\n', /no version in \[project\].*sbom-files/],
-      ['[tool.poetry]\nname = "a"\nversion = "1"\n', /no name in \[project\]/],
+      ['[tool.poetry.x]\nname = "a"\nversion = "1"\n', /no name in \[project\] or \[tool\.poetry\]/],
       ['[project]\nname = "../a"\nversion = "1"\n', /not a Python project name and version/],
       ['[project]\nname = "a"\nversion = "latest"\n', /not a Python project name and version/],
     ];

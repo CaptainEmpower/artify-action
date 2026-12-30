@@ -7,7 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { productOf } = require('./vex.js');
-const { versionOf } = require('./pypi.js');
+const { versionOf } = require('./pypi-names.js');
 
 const SUFFIX = '.cdx.json';
 const MAX_BYTES = 25 * 1024 * 1024; // the store's own limit

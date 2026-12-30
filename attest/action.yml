@@ -47,6 +47,14 @@ inputs:
       sign-provenance-files or vex-files.
     required: false
     default: ''
+  lockfile:
+    description: >-
+      pypi only: the lockfile to generate the SBOM from, relative to the
+      workspace. Empty takes the only uv.lock, poetry.lock, pdm.lock,
+      Pipfile.lock or pylock.toml of the project. A requirements .txt is read
+      only when it is named here, and has to pin every package it installs.
+    required: false
+    default: ''
   provenance-bundle:
     description: >-
       Attach this Sigstore bundle, e.g. the `bundle-path` output of
@@ -149,6 +157,7 @@ runs:
         ATTEST_SBOM: ${{ inputs.sbom }}
         ATTEST_SBOM_FILE: ${{ inputs.sbom-file }}
         ATTEST_SBOM_FILES: ${{ inputs.sbom-files }}
+        ATTEST_LOCKFILE: ${{ inputs.lockfile }}
         ATTEST_PROVENANCE_BUNDLE: ${{ inputs.provenance-bundle }}
         ATTEST_SIGN_PROVENANCE_FILES: ${{ inputs.sign-provenance-files }}
         ATTEST_VEX_FILES: ${{ inputs.vex-files }}
