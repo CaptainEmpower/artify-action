@@ -145,6 +145,15 @@ jobs:
           vex-files: testdata/attest/vex
           attestations-url: ${{ env.STORE }}
           on-failure: fail
+      - id: pypi
+        uses: ./attest
+        with:
+          ecosystem: pypi
+          tenant: acme
+          working-directory: testdata/attest/pypi
+          read-back: 'true'
+          attestations-url: ${{ env.STORE }}
+          on-failure: fail
       # VEX alone: no package.json here, the document says which version.
       - id: vex
         uses: ./attest
@@ -187,18 +196,18 @@ jobs:
         continue-on-error: true
         uses: ./attest
         with:
-          ecosystem: pypi
+          ecosystem: maven
           tenant: acme
           attestations-url: ${{ env.STORE }}
       - name: Each document arrived once, about the right package, with the exported token
         env:
           RESULTS: >-
             npm=${{ steps.npm.outputs.attached }} again=${{ steps.again.outputs.attached }}
-            cargo=${{ steps.cargo.outputs.attached }} vex=${{ steps.vex.outputs.attached }} files=${{ steps.files.outputs.attached }} missing=${{ steps.missing.outcome }}/${{ steps.missing.outputs.attached }}
+            cargo=${{ steps.cargo.outputs.attached }} pypi=${{ steps.pypi.outputs.attached }} vex=${{ steps.vex.outputs.attached }} files=${{ steps.files.outputs.attached }} missing=${{ steps.missing.outcome }}/${{ steps.missing.outputs.attached }}
             mismatch=${{ steps.mismatch.outcome }} unsupported=${{ steps.unsupported.outcome }}
         run: |
           cat "$RUNNER_TEMP/attest.log"
-          want='npm=true again=true cargo=true vex=true files=true missing=success/false mismatch=failure unsupported=failure'
+          want='npm=true again=true cargo=true pypi=true vex=true files=true missing=success/false mismatch=failure unsupported=failure'
           [ "$RESULTS" = "$want" ] || { echo "::error::got '$RESULTS', expected '$want'"; exit 1; }
           node testdata/check-attest-log.js "$RUNNER_TEMP/attest.log"
           [ -z "$(git status --porcelain)" ] || { git status --porcelain; echo "::error::the action left files in the checkout"; exit 1; }

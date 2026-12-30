@@ -1,0 +1,8 @@
+[project]
+name = "Acme_Py"
+version = "1.0.0-beta1"
+requires-python = ">=3.10"
+dependencies = ["six==1.17.0"]
+
+[dependency-groups]
+dev = ["iniconfig"]

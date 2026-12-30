@@ -2,7 +2,7 @@
 // They are downloaded and unpacked, never installed: no package manager, no
 // install script and no dependency resolution runs. To update one, change its
 // version and every hash with it (npm: `npm view <pkg>@<version> dist.integrity`;
-// cargo-cyclonedx: the release's .sha256 files; cosign: its cosign_checksums.txt;
+// cargo-cyclonedx and uv: the release's .sha256 files; cosign: its cosign_checksums.txt;
 // hex turned into base64).
 'use strict';
 
@@ -15,6 +15,7 @@ const { request } = require('./request.js');
 const PNPM = '12.30.1';
 const CARGO_CYCLONEDX = '0.5.10';
 const COSIGN = '3.1.5';
+const UV = '0.11.32';
 
 const pnpm = (target, hash) => ({
   url: `https://registry.npmjs.org/@pnpm/exe.${target}/-/exe.${target}-${PNPM}.tgz`,
@@ -25,6 +26,11 @@ const cargoCyclonedx = (triple, hash) => ({
   url: `https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-${CARGO_CYCLONEDX}/cargo-cyclonedx-${triple}.tar.xz`,
   integrity: `sha256-${hash}`,
   bin: `cargo-cyclonedx-${triple}/cargo-cyclonedx`,
+});
+const uv = (triple, hash) => ({
+  url: `https://github.com/astral-sh/uv/releases/download/${UV}/uv-${triple}.tar.gz`,
+  integrity: `sha256-${hash}`,
+  bin: `uv-${triple}/uv`,
 });
 // A program by itself, not an archive. The Linux builds are static.
 const cosign = (target, hash) => ({
@@ -56,6 +62,15 @@ const TOOLS = {
     'linux-arm64': cargoCyclonedx('aarch64-unknown-linux-gnu', 'aTGyNJFPqb6GhvRr0c5xNYtL5tTNPOa3CCvsIxPlmo4='),
     'darwin-x64': cargoCyclonedx('x86_64-apple-darwin', 'XxTFEjeW4ninplVoYWLvcVhCGDZlhUAnC938SB5RZBw='),
     'darwin-arm64': cargoCyclonedx('aarch64-apple-darwin', 'TDnhNJTVHJ1/Y+KSPnr9tWSKeoBqntdoTb43htLi0do='),
+  },
+  // The musl builds are static, so they also run on glibc systems.
+  uv: {
+    'linux-x64': uv('x86_64-unknown-linux-musl', 'H9BS8ZYQjYfmH8PZj+BrTsdYyaHrFGam/RpDb+RYhfI='),
+    'linux-x64-musl': uv('x86_64-unknown-linux-musl', 'H9BS8ZYQjYfmH8PZj+BrTsdYyaHrFGam/RpDb+RYhfI='),
+    'linux-arm64': uv('aarch64-unknown-linux-musl', '1wza5of+tqrZoJ/o1obfjI769poQB/pYE3miAlrcEKU='),
+    'linux-arm64-musl': uv('aarch64-unknown-linux-musl', '1wza5of+tqrZoJ/o1obfjI769poQB/pYE3miAlrcEKU='),
+    'darwin-x64': uv('x86_64-apple-darwin', 'd/XKJsDeIOmSo2d6F0/hEh7iXDb5sUNKhj91vwd6Bes='),
+    'darwin-arm64': uv('aarch64-apple-darwin', '7TNtC6SduO+JsrQf/6NyzmO9Ay8ipW8AHCZYka7DKCk='),
   },
   cosign: {
     'linux-x64': cosign('linux-amd64', 'kSUC3vS6+BDq82shCk9R4dohT59tZk4qmiFUz8Z+4NY='),

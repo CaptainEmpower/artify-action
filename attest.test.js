@@ -15,6 +15,7 @@ const { execFileSync } = require('node:child_process');
 const { run: planRun, plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
 const { fetchTool, TOOLS } = require('./attest/tools.js');
+const { normalizeVersion, pypiSubject } = require('./attest/pypi.js');
 const { prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
 const SECRET = 'publish-token-1f9c';
@@ -351,7 +352,11 @@ const cases = {
   async 'a mistake in the inputs fails the step'() {
     const root = write(sandbox(), { 'package.json': UI });
     const table = [
-      [{ ecosystem: 'pypi' }, /does not support ecosystem 'pypi'/],
+      [{ ecosystem: 'maven' }, /does not support ecosystem 'maven'/],
+      [{ ecosystem: 'pypi' }, /no pyproject\.toml/],
+      [{ ecosystem: 'pypi', packages: 'a' }, /for pypi use one step per package/],
+      [{ ecosystem: 'pypi', vexFiles: 'v' }, /vex-files is for npm and cargo/],
+      [{ ecosystem: 'pypi', signProvenanceFiles: 'd' }, /sign-provenance-files is for npm and cargo/],
       [{ ecosystem: 'agent' }, /artify-cli attestation attach/],
       [{ tenant: 'a/b' }, /tenant must be/],
       [{ sbom: 'no' }, /sbom must be/],
@@ -651,6 +656,105 @@ const cases = {
     assert.deepEqual(r.subjects[0].documents, []);
   },
 
+  async 'a Python project is planned under the name and version the store knows, from uv.lock alone'() {
+    const above = sandbox();
+    const root = write(path.join(above, 'ws'), {
+      'uv.lock': '', 'pkgs/a/pyproject.toml': '# x\n[project]  # y\nversion = \'1.0.0-beta1\'\nname = "Acme.-Py_x" # z\ndependencies = [\n  # why\n  "six",\n]\n[tool.x]\nname = "no"\n',
+    });
+    const bom = bomOf({ name: 'acme-py-x', version: '1.0.0b1' }, [{ name: 'six', version: '1.17.0', purl: 'pkg:pypi/six@1.17.0' }]);
+    const go = (over = bom) => withEnv(CREDENTIALS, () => planned(root, { ecosystem: 'pypi', workingDirectory: 'pkgs/a' }, { bom: over }));
+    const r = await go();
+    assert.deepEqual(r.problems, []);
+    assert.deepEqual([r.subjects[0].name, r.subjects[0].version, r.subjects[0].written], ['acme-py-x', '1.0.0b1', '1.0.0-beta1']);
+    assert.ok(!('serialNumber' in r.document()) && !('timestamp' in r.document().metadata));
+    const seen = r.seen();
+    assertNoToken(seen);
+    assert.equal(seen.env.UV_OFFLINE, '1');
+    for (const arg of ['--frozen', '--no-config', '--no-default-groups']) assert.ok(seen.args.includes(arg), arg);
+    assert.equal(seen.args[seen.args.indexOf('--package') + 1], 'acme-py-x');
+
+    // A lockfile that is behind the manifest describes something else.
+    assert.match((await go(bomOf({ name: 'acme-py-x', version: '0.9' }, bom.components))).problems[0], /uv\.lock is about acme-py-x@0\.9, but pyproject\.toml says acme-py-x@1\.0\.0b1/);
+    assert.match((await go(bomOf({ name: 'other', version: '1.0.0b1' }, bom.components))).problems[0], /uv\.lock is about other/);
+    // uv leaves out what no supported Python needs, so none can be right.
+    assert.deepEqual((await go({ ...bom, components: [] })).problems, []);
+    fs.rmSync(path.join(root, 'uv.lock'));
+    assert.match((await go()).problems[0], /no uv\.lock.*sbom-file/);
+    // One above the workspace is another project's.
+    write(above, { 'uv.lock': '' });
+    assert.match((await go()).problems[0], /no uv\.lock/);
+  },
+
+  async 'a password or signed query in uv.lock does not reach the SBOM'() {
+    const root = write(sandbox(), { 'uv.lock': '', 'pyproject.toml': '[project]\nname = "a"\nversion = "1"\n' });
+    const kept = 'pkg:pypi/k@1?repository_url=https://pypi.example/simple/';
+    const purls = [
+      // The first two are as uv 0.11.32 writes them.
+      'pkg:pypi/r@1?download_url=https://user:pw%2526x&SECRET%40h.example/r-1.whl%3FExpires%3D9&Signature%3DSECRET&Key-Pair-Id%3DSECRET',
+      `pkg:pypi/v@1?vcs_url=https://SECRET%40h.example/r.git%3Fsubdirectory%3Dx&rev%3Dmain%23${'3481c0a0'.repeat(5)}`,
+      'pkg:pypi/g@1?download_url=https://SECRET%40h.example/g.whl%23SECRET&repository_url=https://u:SECRET@h.example/simple',
+      kept, 'pkg:pypi/p@1',
+    ];
+    const r = await planned(root, { ecosystem: 'pypi' }, { bom: bomOf({ name: 'a', version: '1' }, purls.map((purl, i) => ({ name: `n${i}`, version: '1', purl }))) });
+    assert.deepEqual(r.problems, []);
+    assert.doesNotMatch(JSON.stringify(r.document()), /SECRET/);
+    assert.deepEqual(r.document().components.map((c) => decodeURIComponent(c.purl)), [
+      'pkg:pypi/r@1?download_url=https://h.example/r-1.whl',
+      `pkg:pypi/v@1?vcs_url=https://h.example/r.git#${'3481c0a0'.repeat(5)}`,
+      'pkg:pypi/g@1?download_url=https://h.example/g.whl&repository_url=https://h.example/simple',
+      kept, 'pkg:pypi/p@1',
+    ]);
+  },
+
+  'a long comment or many blank lines in pyproject.toml do not hang the step'() {
+    const root = write(sandbox(), { 'pyproject.toml': `[project]\nname = "a"\nversion = "1"\n${'\n'.repeat(1e5)}dependencies = [\n  # ${'#'.repeat(5000)}\n]\n` });
+    const start = Date.now();
+    assert.equal(pypiSubject(root).name, 'a');
+    assert.ok(Date.now() - start < 2000);
+  },
+
+  async 'a version published as it is written is found when the normal form is not'() {
+    const root = write(sandbox(), { 'bom.json': bomOf({ name: 'a', version: '1.0-beta1' }, []) });
+    const { subjects } = await planned(root, { ecosystem: 'pypi', sbomFiles: 'bom.json' });
+    const go = async (answers, target = {}) => {
+      const s = store(answers);
+      return { ...(await attachAll({ subjects, problems: [] }, { ...TARGET, ecosystem: 'pypi', ...target }, s.io)), urls: s.calls.map((c) => c.url.split('/').at(-1)) };
+    };
+    const ok = { status: 201, body: { indexed: true } };
+    const missing = { status: 404, body: { error: 'not_found' } };
+    assert.deepEqual((await go([ok])).urls, ['1.0b1']);
+    const second = await go([missing, ok]);
+    assert.deepEqual([second.urls, second.problems], [['1.0b1', '1.0-beta1'], []]);
+    // The read-back asks where the document went.
+    const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(root, 'bom.json'))).digest('hex');
+    const back = await go([missing, ok, { status: 200, body: { attestations: [{ indexed: true, attestationDigest: digest }] } }], { confirm: true });
+    assert.deepEqual([back.urls, back.problems], [['1.0b1', '1.0-beta1', '1.0-beta1'], []]);
+    assert.match((await go([missing, missing])).problems[0], /answered 404/);
+    assert.equal((await go([{ status: 403, body: {} }])).urls.length, 1);
+  },
+
+  async 'a Python project that does not say its name and version is refused'() {
+    const table = [
+      ['[project]\nname = "a"\ndynamic = ["version"]\n[tool.x]\nversion = "1"\n', /no version in \[project\].*sbom-files/],
+      ['[tool.poetry]\nname = "a"\nversion = "1"\n', /no name in \[project\]/],
+      ['[project]\nname = "../a"\nversion = "1"\n', /not a Python project name and version/],
+      ['[project]\nname = "a"\nversion = "latest"\n', /not a Python project name and version/],
+    ];
+    for (const [text, reason] of table) {
+      const root = write(sandbox(), { 'pyproject.toml': text, 'uv.lock': '' });
+      await assert.rejects(planned(root, { ecosystem: 'pypi' }), (err) => err instanceof ConfigError && reason.test(err.message));
+    }
+  },
+
+  'Python versions have one normal form'() {
+    const table = {
+      '1.0': '1.0', '1.0.0': '1.0.0', 'v1.02': '1.2', '1.0-Beta.1': '1.0b1', '1.0alpha': '1.0a0', '1.0c2': '1.0rc2', '1.0_preview_3': '1.0rc3', '1.0pre1': '1.0rc1', '1.0+a_b': '1.0+a.b',
+      '1.0-1': '1.0.post1', '1.0.rev2': '1.0.post2', '1.0-dev': '1.0.dev0', '1!2.0': '1!2.0', '0!2.0': '2.0', '1.0+Ubuntu-01': '1.0+ubuntu.1',
+      '1.0rc1.post2.dev3': '1.0rc1.post2.dev3', '2026.12.30': '2026.12.30', latest: null, '1.0/x': null, '': null,
+    };
+    for (const [from, to] of Object.entries(table)) assert.equal(normalizeVersion(from), to, from);
+  },
+
   async 'sbom-files go to the version each one names, with nothing checked out, or not at all'() {
     const sbom = (component, over = {}) => ({ bomFormat: 'CycloneDX', specVersion: '1.5', metadata: { component }, components: [], ...over });
     const root = write(sandbox(), {
@@ -665,6 +769,9 @@ const cases = {
     assert.deepEqual(r.problems, []);
     assert.deepEqual(named(r), [['acme-one', '0.1.0', 'SBOM'], ['acme_two', '0.2.0+b', 'SBOM']]);
     assert.deepEqual(named(await go('ui.json', 'npm')), [['@acme/ui', '1.2.0', 'SBOM']]);
+    write(root, { 'py.json': sbom({ name: 'Acme_Py', version: '1.0-rc1', purl: 'pkg:pypi/acme-py@1.0rc1' }) });
+    assert.deepEqual(named(await go('py.json', 'pypi')), [['acme-py', '1.0rc1', 'SBOM']]);
+    assert.match((await go('ok/b.cdx.json', 'pypi')).problems[0], /is no pypi package/);
 
     const one = { name: 'acme-one', version: '0.1.0' };
     const table = [
