@@ -281,6 +281,7 @@ stub() {
     printf '%s\n' '#!/usr/bin/env bash' \
       "echo \"$name \$*\" >> '$stubs/log'" \
       "case \" \$* \" in *--password-stdin*) echo \"stdin \$(cat)\" >> '$stubs/log' ;; esac" \
+      '[ "$*" != "nuget list source" ] || printf "  1.  %s [Enabled]\n" nuget.org "${STUB_SOURCE:-artify}"' \
       'if [ -n "${STUB_FAIL:-}" ] && [[ "$*" == $STUB_FAIL ]]; then exit 1; fi' > "$stubs/$name"
     chmod +x "$stubs/$name"
   done
@@ -332,6 +333,38 @@ t_netrc_replaces_our_entry_and_keeps_the_others() {
 machine github.com login me password x
 machine conda.artify.monster.example login token password y" && [ "$(file_mode "$file")" = 600 ]
 }
+# go uses the first entry for a host and conda the last, so none may stay.
+t_netrc_replaces_an_entry_in_any_form() {
+  local file; file="$(mktemp)"
+  printf '%s\n' '# machine conda.artify.monster' 'machine a.example login machine password conda.artify.monster' \
+    'machine conda.artify.monster' '  login token' '  password old' '' 'machine b.example login b password b machine' \
+    '  conda.artify.monster login x password y macdef init' 'machine conda.artify.monster' '' 'default login d password d' > "$file"
+  run 0 ECOSYSTEM=conda REGISTRY_URL=https://conda.artify.monster "NETRC=$file" &&
+    expect_file "$file" "machine conda.artify.monster login token password tok123
+# machine conda.artify.monster
+machine a.example login machine password conda.artify.monster
+
+machine b.example login b password b
+ macdef init
+machine conda.artify.monster
+
+default login d password d"
+}
+t_netrc_is_written_through_a_symbolic_link() {
+  local dir; dir="$(mktemp -d)" && echo 'machine a.example login a password a' > "$dir/real" && ln -s real "$dir/.netrc" &&
+    run 0 ECOSYSTEM=conda REGISTRY_URL=https://conda.artify.monster "HOME=$dir" && [ -L "$dir/.netrc" ] &&
+    expect_file "$dir/real" "machine conda.artify.monster login token password tok123
+machine a.example login a password a" && [ "$(file_mode "$dir/real")" = 600 ] && [ "$(ls -A "$dir" | wc -l)" -eq 2 ]
+}
+t_go_with_a_port_writes_both_names_go_may_look_for() {
+  local file; file="$(mktemp)"
+  local i
+  for i in 1 2; do
+    run 0 ECOSYSTEM=go REGISTRY_URL=https://go.example:8443/acme "NETRC=$file" || return 1
+  done
+  expect_file "$file" "machine go.example:8443 login token password tok123
+machine go.example login token password tok123"
+}
 t_huggingface() {
   run 0 ECOSYSTEM=huggingface REGISTRY_URL=https://huggingface.artify.monster/ &&
     expect_file "$sandbox/github_env" "HF_ENDPOINT=https://huggingface.artify.monster
@@ -345,8 +378,24 @@ ARTIFY_RHUB_TOKEN=tok123"
 t_rubygems_names_the_bundler_variable_after_the_host() {
   run 0 ECOSYSTEM=rubygems REGISTRY_URL=https://ruby-gems.artify.monster:8443/ &&
     expect_file "$sandbox/github_env" "RUBYGEMS_HOST=https://ruby-gems.artify.monster:8443
-GEM_HOST_API_KEY=tok123
 BUNDLE_RUBY___GEMS__ARTIFY__MONSTER=token:tok123"
+}
+# Never GEM_HOST_API_KEY: gem sends that to any host a gemspec names.
+t_rubygems_binds_the_key_to_the_host() {
+  run 0 ECOSYSTEM=rubygems REGISTRY_URL=https://rubygems.artify.monster/ &&
+    expect_file "$sandbox/.gem/credentials" "---
+https://rubygems.artify.monster: tok123" && [ "$(file_mode "$sandbox/.gem/credentials")" = 600 ] &&
+    ! grep -q GEM_HOST_API_KEY "$sandbox/github_env" && ! grep -q '::warning::' "$sandbox/stdout"
+}
+t_rubygems_keeps_the_other_keys() {
+  local home; home="$(mktemp -d)" && mkdir "$home/.gem" &&
+    printf -- '---\n:rubygems_api_key: x\n"https://rubygems.artify.monster": old\nhttps://rubygems.artify.monster.example: y\n' > "$home/.gem/credentials"
+  run 0 ECOSYSTEM=rubygems REGISTRY_URL=https://rubygems.artify.monster "HOME=$home" GEM_HOST_API_KEY=other &&
+    grep -q '::warning::GEM_HOST_API_KEY is set' "$sandbox/stdout" &&
+    expect_file "$home/.gem/credentials" "---
+:rubygems_api_key: x
+https://rubygems.artify.monster.example: y
+https://rubygems.artify.monster: tok123"
 }
 t_terraform_names_the_variable_after_the_host() {
   run 0 ECOSYSTEM=terraform REGISTRY_URL=https://tf-modules.artify.monster/ &&
@@ -354,6 +403,15 @@ t_terraform_names_the_variable_after_the_host() {
 }
 t_terraform_rejects_a_host_with_a_port() {
   run 1 ECOSYSTEM=terraform REGISTRY_URL=https://terraform.example:8443 && grep -q "with a port" "$sandbox/stderr" && exported_nothing
+}
+t_terraform_rejects_a_path() {
+  run 1 ECOSYSTEM=terraform REGISTRY_URL=https://api.example/t/acme && grep -q "a host of its own" "$sandbox/stderr" && exported_nothing &&
+    run 1 ECOSYSTEM=terraform REGISTRY_URL=https://api.example LAYOUT=path-prefix && grep -q "a host of its own" "$sandbox/stderr" && exported_nothing
+}
+t_packagist_drops_a_bearer_token_for_the_same_host() {
+  run 0 ECOSYSTEM=packagist REGISTRY_URL=https://packagist.artify.monster \
+    'COMPOSER_AUTH={"bearer":{"packagist.artify.monster":"old","other.example":"b"}}' &&
+    expect_file "$sandbox/github_env" 'COMPOSER_AUTH={"bearer":{"other.example":"b"},"http-basic":{"packagist.artify.monster":{"username":"token","password":"tok123"}}}'
 }
 t_packagist() {
   run 0 ECOSYSTEM=packagist REGISTRY_URL=https://packagist.artify.monster &&
@@ -389,12 +447,21 @@ t_nuget_keeps_the_token_off_the_command_line() {
   local env='NuGetPackageSourceCredentials_artify=Username=token;Password=tok123;ValidAuthenticationTypes=Basic'
   stub dotnet
   run 0 ECOSYSTEM=nuget REGISTRY_URL=https://nuget.artify.monster/t/acme "PATH=$stubs:$PATH" &&
-    expect_file "$stubs/log" "dotnet nuget add source $url --name artify" && expect_file "$sandbox/github_env" "$env" || return 1
+    expect_file "$stubs/log" "dotnet nuget add source $url --name artify
+dotnet nuget list source" && expect_file "$sandbox/github_env" "$env" || return 1
   # Added by an earlier step or by the repository's own config.
   stub dotnet
   run 0 ECOSYSTEM=nuget REGISTRY_URL=https://nuget.artify.monster/t/acme "PATH=$stubs:$PATH" 'STUB_FAIL=nuget add *' &&
     expect_file "$stubs/log" "dotnet nuget add source $url --name artify
-dotnet nuget update source artify --source $url" && expect_file "$sandbox/github_env" "$env"
+dotnet nuget update source artify --source $url
+dotnet nuget list source" && expect_file "$sandbox/github_env" "$env"
+}
+# The variable's name has the case of `artify`, and NuGet would send an empty
+# credential for a source named Artify.
+t_nuget_rejects_a_source_named_in_other_case() {
+  stub dotnet
+  run 1 ECOSYSTEM=nuget REGISTRY_URL=https://nuget.artify.monster/t/acme "PATH=$stubs:$PATH" STUB_SOURCE=Artify &&
+    grep -q "in other letter case" "$sandbox/stderr" && exported_nothing
 }
 t_a_client_that_fails_exports_no_token() {
   stub conan dotnet helm
@@ -409,6 +476,17 @@ t_a_missing_client_is_named() {
   for pair in conan:conan nuget:dotnet helm:helm; do
     run 1 "ECOSYSTEM=${pair%:*}" "REGISTRY_URL=https://${pair%:*}.artify.monster" "PATH=$stubs" &&
       grep -q "needs \`${pair#*:}\` on the PATH" "$sandbox/stderr" && exported_nothing || return 1
+  done
+}
+t_token_only_changes_nothing_where_no_client_config_is_written() {
+  local eco url full
+  for eco in ansible conda huggingface rhub rubygems terraform; do
+    url="https://$eco.artify.monster"; [ "$eco" != ansible ] || url="$url/t/acme"
+    run 0 "ECOSYSTEM=$eco" "REGISTRY_URL=$url" || return 1
+    full="$(cat "$sandbox/github_env" "$sandbox/.netrc" "$sandbox/.gem/credentials" 2> /dev/null || true)"
+    [[ "$full" == *tok123* ]] || return 1
+    run 0 "ECOSYSTEM=$eco" "REGISTRY_URL=$url" EXPORT=token-only || return 1
+    [ "$(cat "$sandbox/github_env" "$sandbox/.netrc" "$sandbox/.gem/credentials" 2> /dev/null || true)" = "$full" ] || { echo "  $eco differs"; return 1; }
   done
 }
 t_token_only_needs_no_client() {
@@ -492,6 +570,17 @@ t_request_exchange_takes_commas_spaces_and_a_ttl() {
   request 0 TOKEN_MODE=exchange 'SCOPES= packages:read, packages:write ' TTL_SECONDS=600 &&
     expect_file "$sandbox/stdout" 'export=true
 body={"scopes":["packages:read","packages:write"],"ttl_seconds":600}'
+}
+t_request_refuses_a_token_the_registry_does_not_take() {
+  request 1 ECOSYSTEM=huggingface && grep -q "huggingface needs token-mode: exchange" "$sandbox/stderr" &&
+    request 0 ECOSYSTEM=huggingface TOKEN_MODE=exchange && request 0 ECOSYSTEM=npm || return 1
+  local mode
+  for mode in direct exchange; do
+    request 1 ECOSYSTEM=packagist "TOKEN_MODE=$mode" EXPORT=false && grep -q "use an Artify API key" "$sandbox/stderr" || return 1
+  done
+}
+t_action_checks_the_ecosystem_before_it_mints_a_token() {
+  awk '/- id: request/{a=1} /- id: token/{a=0} a' "$here/action.yml" | grep -qF 'ECOSYSTEM: ${{ inputs.ecosystem }}'
 }
 t_request_rejects_scopes_in_direct_mode() {
   request 1 SCOPES=packages:read && grep -q "scopes needs token-mode: exchange" "$sandbox/stderr"

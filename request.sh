@@ -5,6 +5,8 @@
 # inputs, like configure.sh.
 #
 # Inputs (environment):
+#   ECOSYSTEM    optional: refused here, before a token is minted, when its
+#                registry does not take the kind of token asked for
 #   TOKEN_MODE   direct (default) | exchange
 #   SCOPES       optional, exchange only: scopes to request, separated by commas
 #                or whitespace, e.g. "packages:read". The endpoint may only
@@ -23,6 +25,7 @@
 # be narrowed, so asking for less and getting more must not pass.
 set -euo pipefail
 
+ECOSYSTEM="${ECOSYSTEM:-}"
 TOKEN_MODE="${TOKEN_MODE:-direct}"
 SCOPES="${SCOPES:-}"
 TTL_SECONDS="${TTL_SECONDS:-}"
@@ -40,6 +43,14 @@ die() {
 case "$EXPORT" in
   true | false | token-only) ;;
   *) die "export must be 'true', 'false' or 'token-only' (got '$EXPORT')" ;;
+esac
+
+# These two registries look the credential up among their API keys and don't
+# verify a GitHub OIDC token. An exchanged token is such a key, but packagist
+# also wants a prefix that it doesn't have.
+case "$ECOSYSTEM:$TOKEN_MODE" in
+  packagist:*) die "the packagist registry does not take GitHub OIDC tokens or exchanged ones yet: use an Artify API key instead of this action" ;;
+  huggingface:direct) die "huggingface needs token-mode: exchange (its registry does not take the GitHub OIDC token itself)" ;;
 esac
 
 case "$TOKEN_MODE" in

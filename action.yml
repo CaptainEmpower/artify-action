@@ -8,14 +8,15 @@ inputs:
   ecosystem:
     description: >-
       Registry ecosystem: agent | ansible | cargo | cocoapods | conan | conda | docker | generic |
-      go | helm | huggingface | maven | npm | nuget | packagist | pypi | rhub | rubygems | terraform
+      go | helm | huggingface | maven | npm | nuget | packagist | pypi | rhub | rubygems | terraform.
+      packagist is refused for now: its registry does not take these tokens yet.
     required: true
   registry-url:
     description: >-
       Base URL of the Artify registry. With layout=subdomain (default), the ecosystem's own host,
       e.g. https://npm.artify.monster or https://cargo.artify.monster. ansible and go need the
       tenant in it: https://ansible.artify.monster/t/<tenant>, https://go.artify.monster/<tenant>.
-      With layout=path-prefix, the base the /<ecosystem>/ paths hang off, e.g. https://api.example/t/acme.
+      terraform takes no path. With layout=path-prefix, the base the /<ecosystem>/ paths hang off, e.g. https://api.example/t/acme.
     required: true
   layout:
     description: >-
@@ -35,7 +36,7 @@ inputs:
     description: >-
       'direct' (default): use the GitHub OIDC JWT as the registry credential.
       'exchange': trade it for a short-lived OPAQUE registry token —
-      for CLIs that can't carry the JWT directly.
+      for CLIs that can't carry the JWT directly. huggingface needs it.
     required: false
     default: 'direct'
   exchange-url:
@@ -65,7 +66,7 @@ inputs:
       `token` output. Use 'false' for a publish token, so only the step that
       reads the output holds it. 'token-only': deliver only the ecosystem's
       credential ($CARGO_HOME/credentials.toml + static provider env for cargo;
-      ~/.netrc for go and conda; env vars for the others), without writing client config files like
+      ~/.netrc for go and conda; ~/.gem/credentials for rubygems; env vars for the others), without writing client config files like
       config.toml, running a CLI login, or exporting the generic ARTIFY_TOKEN.
       Use it when the repository owns its client config -- a cargo workspace
       that must commit [registries.<name>] for Dependabot, for instance.
@@ -102,6 +103,7 @@ runs:
     - id: request
       shell: bash
       env:
+        ECOSYSTEM: ${{ inputs.ecosystem }}
         TOKEN_MODE: ${{ inputs.token-mode }}
         SCOPES: ${{ inputs.scopes }}
         TTL_SECONDS: ${{ inputs.ttl-seconds }}

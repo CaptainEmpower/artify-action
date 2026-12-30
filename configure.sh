@@ -17,7 +17,8 @@
 #                 writes no client config file and runs no CLI login: it only
 #                 delivers the credential where the ecosystem's client reads it
 #                 ($CARGO_HOME/credentials.toml + static provider env for cargo;
-#                 ~/.netrc for go and conda; env vars for the others), leaving
+#                 ~/.netrc for go and conda; ~/.gem/credentials for rubygems;
+#                 env vars for the others), leaving
 #                 config files such as config.toml to the caller. For the
 #                 ecosystems whose credential lives inside the client config
 #                 file itself (npm, helm) or a CLI login (docker), and for
@@ -111,22 +112,89 @@ require_tenant_path() {
   esac
 }
 
-# The credential for the clients that read ~/.netrc, for this host only. Ours
-# goes first because the first entry for a host wins; one written by an earlier
-# run (always this exact single-line form) is replaced, any other is kept.
-write_netrc() {
-  local file="${NETRC:-$HOME/.netrc}" machine="${host%%:*}"
+# Put the text on standard input in a credentials file, mode 0600. A symbolic
+# link is written through, so the file it points to stays the one in use.
+write_private() {
+  local file="$1"
   (
     umask 077
+    mkdir -p "$(dirname "$file")"
     tmp="$(mktemp "$file.XXXXXX")"
     trap 'rm -f "$tmp"' EXIT
-    printf 'machine %s login token password %s\n' "$machine" "$ARTIFY_TOKEN" > "$tmp"
-    if [ -f "$file" ]; then
-      awk -v ours="machine $machine login token password " 'index($0, ours) != 1' "$file" >> "$tmp"
+    cat > "$tmp"
+    if [ -L "$file" ]; then
+      chmod 600 "$file" 2> /dev/null || true   # it may not exist yet
+      cat "$tmp" > "$file"
+    else
+      mv -f "$tmp" "$file"
+      trap - EXIT
     fi
-    mv -f "$tmp" "$file"
-    trap - EXIT
   )
+}
+
+# netrc_without <file> <machine>... ; prints the file without the entries for
+# those machines, whatever lines they are spread over.
+netrc_without() {
+  local file="$1"; shift
+  awk -v machines="$*" '
+    BEGIN { n = split(machines, list, " "); for (i = 1; i <= n; i++) ours[list[i]] = 1 }
+    macro { print; if ($0 ~ /^[[:space:]]*$/) macro = 0; next }
+    {
+      rest = $0; out = ""; dropped = 0
+      while (match(rest, /[^[:space:]]+/)) {
+        lead = substr(rest, 1, RSTART - 1); word = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (value == "machine") {
+          skip = (word in ours); value = ""
+          if (!skip) { out = out held lead word } else dropped = 1
+          continue
+        }
+        if (value != "") value = ""
+        else if (word ~ /^#/) { out = out lead word rest; break }
+        else if (word == "machine") { value = word; held = lead word; skip = 0; dropped = 1; continue }
+        else if (word == "default") skip = 0
+        else if (word == "macdef") { skip = 0; macro = 1 }
+        else if (word == "login" || word == "password" || word == "account") value = word
+        if (skip) dropped = 1; else out = out lead word
+      }
+      if (value == "machine") held = held " "
+      if (out != "" || !dropped) print out
+    }
+  ' "$file"
+}
+
+# The credential for the clients that read ~/.netrc, for this host only. Any
+# entry the file has for the host is replaced: go and curl use the first one,
+# conda the last. Go 1.24 and later look for the port as well, the others don't.
+write_netrc() {
+  local file="${NETRC:-$HOME/.netrc}" machine="${host%%:*}" name text
+  local names="$machine"
+  if [ "$ECOSYSTEM" = go ] && [ "$host" != "$machine" ]; then names="$host $machine"; fi
+  text="$(
+    for name in $names; do printf 'machine %s login token password %s\n' "$name" "$ARTIFY_TOKEN"; done
+    # shellcheck disable=SC2086 # one argument per name
+    if [ -f "$file" ]; then netrc_without "$file" $names; fi
+  )"
+  printf '%s\n' "$text" | write_private "$file"
+}
+
+# The key for one host in RubyGems' credentials file, a flat YAML map. `gem`
+# sends GEM_HOST_API_KEY to whichever host a push goes to, and a gemspec can
+# name another one (allowed_push_host), so the token is not put there.
+write_gem_credentials() {
+  local file="$HOME/.gem/credentials" url="$1" text
+  text="$(
+    if [ -f "$file" ]; then
+      awk -v url="$url" '
+        { key = $0; gsub(/["\047]/, "", key) }
+        index(key, url ": ") != 1 && index(key, url "/: ") != 1
+      ' "$file"
+    else
+      echo '---'
+    fi
+    printf '%s: %s\n' "$url" "$ARTIFY_TOKEN"
+  )"
+  printf '%s\n' "$text" | write_private "$file"
 }
 
 require_command() {
@@ -317,19 +385,31 @@ case "$ECOSYSTEM" in
     if ! token_only; then
       require_command dotnet
       url="$(ecosystem_url nuget)v3/index.json"
-      dotnet nuget add source "$url" --name artify > /dev/null 2>&1 ||
-        dotnet nuget update source artify --source "$url"
+      if ! added="$(dotnet nuget add source "$url" --name artify 2>&1)"; then
+        # Usually `artify` is there already. If not, only the first error says why.
+        dotnet nuget update source artify --source "$url" || die "dotnet nuget add source: $added"
+      fi
+      # NuGet ignores the case of a source's name, but not that of the variable.
+      sources="$(dotnet nuget list source)"
+      case "$sources" in
+        *" artify ["*) ;;
+        *) die "a NuGet source is named like 'artify' in other letter case: rename it to artify" ;;
+      esac
     fi
     set_env NuGetPackageSourceCredentials_artify "Username=token;Password=${ARTIFY_TOKEN};ValidAuthenticationTypes=Basic"
     ;;
   packagist)
+    # request.sh refuses this ecosystem until its registry takes these tokens.
     # All environment, so token-only writes the same; composer.json names the
     # repository. COMPOSER_AUTH holds the credentials for every host, so one
     # that is already set (a GitHub token, say) is added to.
+    # A bearer token for this host would win over ours, so it is dropped.
     auth="{\"http-basic\":{\"${host}\":{\"username\":\"token\",\"password\":\"${ARTIFY_TOKEN}\"}}}"
     if [ -n "${COMPOSER_AUTH:-}" ]; then
       require_command jq
-      auth="$(printf '%s\n%s' "$COMPOSER_AUTH" "$auth" | jq -cse 'if length == 2 and (.[0] | type) == "object" then .[0] * .[1] else error end' 2> /dev/null)" ||
+      auth="$(printf '%s\n%s' "$COMPOSER_AUTH" "$auth" | jq -cse --arg host "$host" '
+        if length == 2 and (.[0] | type) == "object" then .[0] * .[1] else error end
+        | if .bearer then del(.bearer[$host]) else . end' 2> /dev/null)" ||
         die "COMPOSER_AUTH is already set and is not a JSON object"
     fi
     set_env COMPOSER_AUTH "$auth"
@@ -342,14 +422,18 @@ case "$ECOSYSTEM" in
     set_env ARTIFY_RHUB_TOKEN "$ARTIFY_TOKEN"
     ;;
   rubygems)
-    # All environment, so token-only writes the same. gem push, yank and owner
-    # use the first two; Bundler the third, whose name is the host (. is __ and
-    # - is ___), so a Gemfile names the source without a credential.
+    # No client config, so token-only writes the same. gem push, yank and owner
+    # use RUBYGEMS_HOST and the credentials file; Bundler the variable, whose name
+    # is the host (. is __ and - is ___), so a Gemfile names the source without a
+    # credential.
     url="$(ecosystem_url rubygems)"
     machine="${host%%:*}"
     machine="${machine//-/___}"; machine="${machine//./__}"
     set_env RUBYGEMS_HOST "${url%/}"
-    set_env GEM_HOST_API_KEY "$ARTIFY_TOKEN"
+    write_gem_credentials "${url%/}"
+    if [ -n "${GEM_HOST_API_KEY:-}" ]; then
+      echo "::warning::GEM_HOST_API_KEY is set, and gem uses it instead of the Artify token, for every host"
+    fi
     set_env "BUNDLE_$(printf '%s' "$machine" | tr '[:lower:]' '[:upper:]')" "token:${ARTIFY_TOKEN}"
     ;;
   terraform)
@@ -358,6 +442,10 @@ case "$ECOSYSTEM" in
     case "$host" in
       *:*) die "terraform reads no credential from the environment for a host with a port (got '$host')" ;;
     esac
+    # They address a registry by its host alone.
+    if [ "$LAYOUT" != subdomain ] || [ "$host_and_path" != "$host" ]; then
+      die "terraform needs a host of its own, without a path or layout: path-prefix (got '$REGISTRY_URL')"
+    fi
     machine="${host//-/__}"
     set_env "TF_TOKEN_${machine//./_}" "$ARTIFY_TOKEN"
     ;;
