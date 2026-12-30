@@ -277,7 +277,7 @@ A Python package needs a `uv.lock`, and its name and version in `[project]` of
 `pyproject.toml`:
 
 ```yaml
-  - run: uv build && uv publish
+  - run: uv build && uvx twine upload dist/*   # uv publish ignores TWINE_*, and would go to pypi.org
   - uses: CaptainEmpower/artify-action/attest@<commit-sha>
     with:
       ecosystem: pypi
@@ -285,8 +285,10 @@ A Python package needs a `uv.lock`, and its name and version in `[project]` of
 ```
 
 The SBOM is about every file that the version has when it is attached, so put
-this step after the last upload. If the build sets the version (`dynamic`), or
-you use another lockfile, pass your own SBOM. Signing and VEX documents are for
+this step after the last upload. Passwords and queries in the URLs of `uv.lock`
+are left out of it. If the build sets the version (`dynamic`), or `[project]`
+has no name and version, pass your own SBOM as `sbom-files`; for another
+lockfile, as `sbom-file`. Signing and VEX documents are for
 npm and cargo only.
 
 | Input | Default | Notes |
@@ -327,7 +329,7 @@ commit gives the same SBOM, so running the step again adds nothing.
 | `package-lock.json`, `npm-shrinkwrap.json` | npm's own `npm sbom` | |
 | `pnpm-lock.yaml` | pnpm's own `pnpm sbom` | includes the workspace packages yours depends on |
 | `Cargo.lock` | `cargo-cyclonedx` | dependencies for every platform. Build dependencies are listed with scope `excluded`. Default features. Linux and macOS runners |
-| `uv.lock` | `uv export` | dependencies for every platform and Python version, without extras. The lockfile is read as it is, offline. A workspace package yours depends on is listed without a package URL. Linux and macOS runners |
+| `uv.lock` | `uv export` | dependencies for every platform and Python version, without extras. The lockfile is read as it is, offline: run `uv lock --check` before the build to be sure that it matches `pyproject.toml`. A workspace package yours depends on is listed without a package URL. Linux and macOS runners |
 
 For yarn, bun, Poetry, Windows runners with pnpm, cargo or uv, or a package built in a
 directory the lockfile does not know (`dist/`), pass `sbom-file`.

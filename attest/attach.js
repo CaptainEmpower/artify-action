@@ -81,7 +81,8 @@ async function attach({ url, token, body, signed }, io) {
     return `${outcome}, signed by ${verifiedIdentity}`;
   }
   const tries = attempts > 1 ? ` after ${attempts} attempts` : '';
-  throw new Error([`the store answered ${status}${tries}: ${serverMessage(answer)}`, HINTS[status]].filter(Boolean).join('. '));
+  const text = [`the store answered ${status}${tries}: ${serverMessage(answer)}`, HINTS[status]].filter(Boolean).join('. ');
+  throw Object.assign(new Error(text), { status });
 }
 
 // Ask the store what it now holds for the version, and return why each document
@@ -107,8 +108,10 @@ async function readBack({ url, token, sent }, io) {
 async function attachAll({ subjects, problems }, { base, tenant, ecosystem, token, confirm = false }, io) {
   const done = [];
   const failed = [...problems];
-  for (const { name, version, documents } of subjects) {
-    const url = storeUrl(base, { tenant, ecosystem, name, version });
+  for (const { name, version, written, documents } of subjects) {
+    let url = storeUrl(base, { tenant, ecosystem, name, version });
+    // A Python version may have been published as it is written, not in its normal form.
+    let other = written && storeUrl(base, { tenant, ecosystem, name, version: written });
     const sent = [];
     for (const { kind, file, sign, signed, held } of documents) {
       try {
@@ -118,7 +121,11 @@ async function attachAll({ subjects, problems }, { base, tenant, ecosystem, toke
         }
         if (sign) throw new Error('it was not signed');
         const body = fs.readFileSync(file);
-        const outcome = await attach({ url, token, body, signed }, io);
+        const outcome = await attach({ url, token, body, signed }, io).catch((err) => {
+          if (err.status !== 404 || !other) throw err;
+          [url, other] = [other, undefined];
+          return attach({ url, token, body, signed }, io);
+        });
         sent.push({ what: `${kind} of ${name}@${version}`, outcome, signed, digest: createHash('sha256').update(body).digest('hex') });
       } catch (err) {
         failed.push(`${kind} of ${name}@${version} not attached: ${err.message}`);

@@ -391,7 +391,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   const env = ecosystem === 'cargo' && !published ? cargoEnv(home) : cleanEnv(home);
 
   const found = published ? [] : ecosystem === 'npm' ? [npmSubject(dir)] : ecosystem === 'pypi' ? pypiSubjects(dir) : cargoSubjects(dir, wanted, env);
-  const subjects = found.map(({ name, version }) => ({ name, version, documents: [] }));
+  const subjects = found.map(({ name, version, written }) => ({ name, version, written, documents: [] }));
   const problems = [];
   const attempt = async (what, fn) => {
     try {
@@ -403,7 +403,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
 
   if (sbomsOnly) {
     await attempt('no SBOM', () => {
-      for (const { name, version, file } of readSboms(sbomFiles, realWorkspace, ecosystem)) subjects.push({ name, version, documents: [{ kind: 'SBOM', file }] });
+      for (const { name, version, written, file } of readSboms(sbomFiles, realWorkspace, ecosystem)) subjects.push({ name, version, written, documents: [{ kind: 'SBOM', file }] });
     });
   } else if (sbomFile) {
     await attempt('no SBOM', () => {

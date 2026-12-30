@@ -13,9 +13,8 @@ const PHASE = { alpha: 'a', beta: 'b', c: 'rc', pre: 'rc', preview: 'rc' };
 // PEP 503: the one spelling that every other compares equal to.
 const normalizeName = (name) => (NAME.test(name) ? name.toLowerCase().replace(/[-_.]+/g, '-') : null);
 
-// PEP 440's normal form, which build tools write into what they publish
-// (`1.0-beta1` becomes `1.0b1`). The store looks a version up by that text. Null
-// when it is no version.
+// PEP 440's normal form (`1.0-beta1` becomes `1.0b1`), for comparing two
+// spellings of one version. Null when it is no version.
 function normalizeVersion(version) {
   const m = VERSION.exec(String(version).trim().toLowerCase());
   if (!m) return null;
@@ -31,10 +30,15 @@ function normalizeVersion(version) {
   ].join('');
 }
 
-// { name, version } as the store knows them, or null.
+// { name, version }, or null. The store looks a version up by the text it was
+// published under. Most build tools publish the normal form, but hatchling the
+// text of pyproject.toml: `written` is that one, where it is another. A registry
+// that has one spelling of a version refuses the rest, so at most one exists.
 function versionOf(name, version) {
   const [n, v] = [normalizeName(String(name)), normalizeVersion(version)];
-  return n && v ? { name: n, version: v } : null;
+  if (!n || !v) return null;
+  const written = String(version).trim();
+  return { name: n, version: v, ...(written === v ? {} : { written }) };
 }
 
 // The text of the [project] table. Not a TOML parser: it reads the two plain
@@ -47,21 +51,21 @@ function projectTable(text) {
   const length = lines.slice(start + 1).findIndex((l) => /^\s*\[\[?\s*[\w"'][^\]]*\]\]?\s*(?:#.*)?$/.test(l));
   return lines.slice(start + 1, length === -1 ? undefined : start + 1 + length).join('\n');
 }
-const field = (table, key) => new RegExp(String.raw`^\s*${key}\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$`, 'm').exec(table)?.slice(1).find((v) => v !== undefined);
+const field = (table, key) => new RegExp(String.raw`^[ \t]*${key}[ \t]*=[ \t]*(?:"([^"\\]*)"|'([^']*)')[ \t]*(?:#.*)?$`, 'm').exec(table)?.slice(1).find((v) => v !== undefined);
 
 function pypiSubject(dir) {
   const manifest = path.join(dir, 'pyproject.toml');
   if (!fs.existsSync(manifest)) throw new Error(`no pyproject.toml in ${dir}; set working-directory to the project you published`);
   const table = projectTable(fs.readFileSync(manifest, 'utf8'));
   const [name, version] = ['name', 'version'].map((key) => table && field(table, key));
-  if (!name) throw new Error(`${manifest} has no name in [project]`);
+  if (!name) throw new Error(`${manifest} has no name in [project]; make the SBOM yourself, and pass it as sbom-files`);
   if (!version) {
     throw new Error(`${manifest} has no version in [project]. If the build sets it, ` +
       'make the SBOM yourself with that version in metadata.component, and pass it as sbom-files');
   }
   const subject = versionOf(name, version);
   if (!subject) throw new Error(`${manifest}: '${name}' ${version} is not a Python project name and version`);
-  return { ...subject, dir, hasDependencies: /^\s*dependencies\s*=\s*\[(?:\s|#.*)*["']/m.test(table) };
+  return { ...subject, dir };
 }
 
 function assertLock(dir, stop) {
@@ -71,6 +75,20 @@ function assertLock(dir, stop) {
       throw new Error(`no uv.lock in ${dir} or above it. SBOMs are generated from uv's lockfile only; for another, generate one yourself and pass it as sbom-file`);
     }
   }
+}
+
+// A lockfile can name a package by a URL with a password or a signed query, and
+// uv copies it into the purl. Drop both; what is left says where it came from.
+const publicUrl = (url) => url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1').replace(/[?#].*$/s, '');
+function publicPurl(purl) {
+  const [base, qualifiers] = purl.split(/\?(.*)/s);
+  if (!qualifiers) return purl;
+  return `${base}?${qualifiers.split('&').map((q) => {
+    const [key, value = ''] = q.split(/=(.*)/s);
+    const url = decodeURIComponent(value);
+    const clean = publicUrl(url);
+    return clean === url ? q : `${key}=${encodeURIComponent(clean)}`;
+  }).join('&')}`;
 }
 
 // `--frozen` takes uv.lock as it is and writes nothing. Nothing is resolved or
@@ -87,7 +105,8 @@ async function pypiSboms([subject], { workspace, work, env, io, fetchTool, exec 
   if (said?.name !== subject.name || said.version !== subject.version) {
     throw new Error(`uv.lock is about ${name}@${version}, but pyproject.toml says ${subject.name}@${subject.version}; is the lockfile up to date?`);
   }
+  for (const c of bom.components ?? []) if (c.purl) c.purl = publicPurl(c.purl);
   return [bom];
 }
 
-module.exports = { pypiSubject, pypiSboms, versionOf, normalizeVersion };
+module.exports = { pypiSubject, pypiSboms, versionOf, normalizeVersion, publicPurl };
