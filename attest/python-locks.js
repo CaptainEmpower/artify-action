@@ -146,7 +146,7 @@ function declared(manifest) {
       return { ...r, ranges: [range.startsWith('@') ? '' : range], allows: satisfies, marked: marker !== undefined };
     });
   }
-  return Object.entries(table(manifest.tool?.poetry?.dependencies)).filter(([name]) => name !== 'python').flatMap(([name, spec]) => {
+  return Object.entries(table(manifest.tool?.poetry?.dependencies)).filter(([name]) => normalizeName(name) !== 'python').flatMap(([name, spec]) => {
     const specs = list(spec).filter((s) => s.optional !== true);
     return specs.length === 0 ? [] : [{ name: normalizeName(name), extras: specs.flatMap((s) => list(s.extras)), ranges: specs.map((s) => (typeof s === 'string' ? s : s.version ?? '')), allows: poetrySatisfies, marked: specs.every((s) => s.markers || s.python || s.platform) }];
   });
@@ -158,25 +158,37 @@ const PYLOCK = /^pylock(?:\..+)?\.toml$/;
 const REQUIREMENTS = /\.txt$/;
 const readsLock = (file) => [...Object.keys(READERS), 'Pipfile.lock'].includes(path.basename(file)) || PYLOCK.test(path.basename(file)) || REQUIREMENTS.test(file);
 
-// Requirements whose locked version the project overrides on purpose.
-const overridden = ({ tool = {} }) => new Set([
-  ...list(tool.uv?.['override-dependencies']).map((d) => requirement(d.name ?? d)?.name),
-  ...Object.keys(table(tool.pdm?.resolution?.overrides)).map(normalizeName),
-]);
+// Requirements that the project settles elsewhere on purpose: `replaced` ones
+// may be locked at any version or not at all, and `local` ones come from a
+// directory, git or a URL, where uv does not look at the range. In a uv
+// workspace the root says so for its members.
+function settled(manifests) {
+  const [replaced, local] = [new Set(), new Set()];
+  for (const { tool = {} } of manifests) {
+    for (const key of ['override-dependencies', 'exclude-dependencies']) {
+      for (const d of list(tool.uv?.[key])) replaced.add(requirement(d.name ?? d)?.name);
+    }
+    for (const name of Object.keys(table(tool.pdm?.resolution?.overrides))) replaced.add(normalizeName(name));
+    for (const [name, from] of Object.entries(table(tool.uv?.sources))) {
+      if (list(from).some((s) => s.path ?? s.workspace ?? s.git ?? s.url)) local.add(normalizeName(name));
+    }
+  }
+  return { replaced, local };
+}
 
 // The SBOM against what pyproject.toml requires. `missing` and `outside` (locked
 // at a version that the range does not allow) mean that the lockfile is older.
 // With a marker both can be right, if no supported platform needs it: `skipped`
-// and `unsure`.
-function compared(manifest, subject, bom) {
+// and `unsure`. `root` is the manifest beside the lockfile, if it is another.
+function compared(manifest, subject, bom, root = {}) {
   const versions = new Map();
   for (const c of bom.components ?? []) versions.set(normalizeName(c.name), [...(versions.get(normalizeName(c.name)) ?? []), c.version]);
-  const ignored = overridden(manifest);
+  const { replaced, local } = settled([manifest, root]);
   const result = { missing: [], outside: [], skipped: [], unsure: [] };
-  for (const d of declared(manifest).filter(({ name }) => name !== subject.name)) {
+  for (const d of declared(manifest).filter(({ name }) => name !== subject.name && !replaced.has(name))) {
     const locked = versions.get(d.name);
     if (!locked) result[d.marked ? 'skipped' : 'missing'].push(d.name);
-    else if (!ignored.has(d.name) && !locked.some((v) => v === undefined || d.ranges.some((r) => d.allows(v, r)))) {
+    else if (!local.has(d.name) && !locked.some((v) => v === undefined || d.ranges.some((r) => d.allows(v, r)))) {
       result[d.marked ? 'unsure' : 'outside'].push(`${d.name} ${locked.join(' and ')} (pyproject.toml: ${d.ranges.join(' or ').trim()})`);
     }
   }
@@ -200,7 +212,7 @@ function lockedSbom(subject, file, { manifest, toml, workspace }) {
   else if (READERS[base]) packages = READERS[base](toml(file), manifest);
   else if (PYLOCK.test(base)) packages = pylock(toml(file));
   else {
-    const read = requirements(file, workspace);
+    const read = requirements(file, workspace, subject.dir);
     packages = read.packages.map(component);
     if (!read.hashed) doubt = 'it has no hashes';
   }

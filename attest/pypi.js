@@ -52,8 +52,6 @@ function findLock(dir, workspace, named) {
   if (named) {
     const file = path.resolve(workspace, named);
     if (!fs.existsSync(file)) throw new Error(`lockfile ${named} does not exist`);
-    const real = fs.realpathSync(file);
-    if (path.relative(workspace, real).startsWith('..')) throw new Error(`lockfile ${named} is outside the workspace`);
     if (path.basename(file) !== 'uv.lock' && !readsLock(file)) throw new Error(`lockfile ${named} is none that this action reads (${LOCKS.join(', ')} or a requirements .txt)`);
     // uv takes the one it finds, and cannot be given another.
     if (path.basename(file) === 'uv.lock' && file !== nearestUvLock(dir, workspace)) throw new Error(`lockfile ${named} is not the uv.lock of the project in ${dir}`);
@@ -102,8 +100,10 @@ function uvSbom(subject, cli, { env, exec }) {
   return bom;
 }
 
-// Tools quote the files they cannot read, and the URLs in those can hold a password.
-const scrub = (text) => text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s"'<>]*)/gi, (_, scheme, rest) => scheme + rest.replace(/^[^/]*@/, '').replace(/\?.*$/, ''));
+// Tools quote the files they cannot read, and the URLs in those can hold a
+// password: drop the lines uv quotes, and what a URL has before its host or after its path.
+const scrub = (text) => text.split('\n').filter((l) => !/^\s*\d*\s*\|/.test(l)).join('\n')
+  .replace(/:\/\/[^\s"]*/g, (rest) => rest.replace(/^:\/\/.*@/, '://').replace(/\?[^'<>)]*/, ''));
 
 async function pypiSboms(subjects, context) {
   try {
@@ -116,6 +116,7 @@ async function pypiSboms(subjects, context) {
 async function generate([subject], { workspace, work, env, io, log, warn, fetchTool, exec, lockfile }) {
   const lock = findLock(subject.dir, workspace, lockfile);
   const label = path.relative(workspace, lock);
+  if (path.relative(workspace, fs.realpathSync(lock)).startsWith('..')) throw new Error(`lockfile ${label} is outside the workspace`);
   const parser = await fetchTool('smol-toml', work, env, io);
   const toml = (file) => JSON.parse(exec(process.execPath, [path.join(__dirname, 'toml.js'), parser, file], { cwd: work, env }));
   const manifest = toml(path.join(subject.dir, 'pyproject.toml'));
@@ -135,9 +136,12 @@ async function generate([subject], { workspace, work, env, io, log, warn, fetchT
       throw new Error(`${label}: ${err.message}`);
     }
   }
-  const { missing, outside, unsure } = compared(manifest, subject, bom);
+  const beside = path.join(path.dirname(lock), 'pyproject.toml');
+  const root = path.basename(lock) === 'uv.lock' && path.dirname(lock) !== subject.dir && fs.existsSync(beside) ? toml(beside) : undefined;
+  const { missing, outside, skipped, unsure } = compared(manifest, subject, bom, root);
   if (outside.length > 0) throw new Error(`${label} has versions that pyproject.toml does not allow: ${outside.join('; ')}; is it up to date?`);
   if (unsure.length > 0) warn(`artify-attest: ${label} has versions that pyproject.toml does not allow, unless no platform it supports needs them: ${unsure.join('; ')}`);
+  if (skipped.length > 0 && !bom.compositions) warn(`artify-attest: ${label} does not list ${skipped.join(', ')}, which pyproject.toml requires for some platforms; is it up to date?`);
   if (missing.length > 0) throw new Error(`${label} does not list ${missing.join(', ')}, which pyproject.toml requires; is it up to date?`);
   log(`artify-attest: read ${label}`);
   return [bom];

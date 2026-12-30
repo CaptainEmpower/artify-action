@@ -46,10 +46,16 @@ function options(text) {
   }
   return found;
 }
+// PowerShell writes UTF-16, with a byte order mark.
+function decoded(bytes) {
+  const utf16 = { fffe: 'utf-16le', feff: 'utf-16be' }[bytes.subarray(0, 2).toString('hex')];
+  return new TextDecoder(utf16 ?? 'utf-8').decode(bytes);
+}
 const ITSELF = /^\.(?:\[[^\]]*\])?$/;
 
+// `project` is the directory of the package itself, which `pip freeze` can list.
 // Returns { packages: [{ name, version, index, elsewhere }], hashed }.
-function requirements(file, workspace) {
+function requirements(file, workspace, project) {
   const seen = new Set();
   const packages = [];
   let index;
@@ -61,7 +67,7 @@ function requirements(file, workspace) {
     if (path.relative(workspace, real).startsWith('..')) throw new Error(`${from} includes a file outside the workspace`);
     if (seen.has(real)) return;
     seen.add(real);
-    for (const { number, text } of joined(fs.readFileSync(real, 'utf8'))) {
+    for (const { number, text } of joined(decoded(fs.readFileSync(real)))) {
       const where = `line ${number} of ${path.relative(workspace, real)}`;
       if (text.startsWith('-')) {
         for (const [kind, value] of options(text)) {
@@ -70,13 +76,18 @@ function requirements(file, workspace) {
             if (!URL.canParse(value) || /\$\{/.test(value.replace(/^([a-z]+:\/\/)[^/]*@/, '$1'))) throw new Error(`${where} has an index URL that cannot be read`);
             index = value;
           } else if (kind === 'extra') several = true; // which one a package came from is not written down
-          else if (kind === 'editable' && !ITSELF.test(value)) throw new Error(`${where} names no version`);
+          else if (kind === 'editable' && !ITSELF.test(value) && path.resolve(path.dirname(real), value) !== project) {
+            const egg = /#(?:[^&]*&)*egg=([A-Za-z0-9._-]{1,214})/.exec(value)?.[1];
+            if (!egg || !normalizeName(egg)) throw new Error(`${where} names no version`);
+            packages.push({ name: egg, elsewhere: true });
+            hashed = false;
+          }
         }
         continue;
       }
       if (ITSELF.test(text)) continue;
       const r = requirement(text);
-      const pin = r && /^\(?\s*===?\s*([^\s;,)*]+)\s*\)?\s*(?=;|--hash|$)/.exec(r.rest);
+      const pin = r && /^\(?\s*===?\s*([^\s;,)*]+)(?:\s*\))?\s*(?=;|--hash|$)/.exec(r.rest);
       if (r?.rest.startsWith('@')) packages.push({ name: r.name, elsewhere: true });
       else if (pin) packages.push({ name: r.name, version: pin[1] });
       else throw new Error(`${where} does not name one version (name==version)`);

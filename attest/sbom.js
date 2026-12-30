@@ -60,7 +60,9 @@ function exec(file, args, options) {
   try {
     return execFileSync(file, args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
   } catch (err) {
-    const said = String(err.stderr || err.message).trim().slice(-1500);
+    const all = String(err.stderr || err.message).trim();
+    // Whole lines only: half a line can hide what is in it from what redacts it.
+    const said = all.length > 1500 ? all.slice(-1500).replace(/^[^\n]*\n?/, '') || all.slice(0, 1500) : all;
     throw new Error(`${path.basename(file)} failed: ${said}`);
   }
 }

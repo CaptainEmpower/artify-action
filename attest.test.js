@@ -27,7 +27,7 @@ const sandbox = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'att
 const write = (root, files) => {
   for (const [name, content] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
-    fs.writeFileSync(path.join(root, name), typeof content === 'string' ? content : JSON.stringify(content));
+    fs.writeFileSync(path.join(root, name), typeof content === 'string' || Buffer.isBuffer(content) ? content : JSON.stringify(content));
   }
   return root;
 };
@@ -793,7 +793,8 @@ const cases = {
       assert.doesNotMatch(JSON.stringify(r.bom), new RegExp(SECRET));
       // Only a pylock.toml can be for one platform, and lacks colorama without saying why.
       assert.equal(r.bom.compositions?.[0].aggregate, file === 'pylock.toml' ? 'unknown' : undefined);
-      assert.equal(r.warnings.length, file === 'pylock.toml' ? 1 : 0, r.warnings[0]);
+      assert.equal(r.warnings.length, 1);
+      assert.match(r.warnings[0], file === 'pylock.toml' ? /may not list every package: it lacks colorama/ : /does not list colorama/);
       assert.equal(r.bom.metadata.component.purl, 'pkg:pypi/acme@1.0');
     }
 
@@ -829,7 +830,6 @@ const cases = {
     assert.match((await go({ 'requirements.txt': 'requests==1' })).problem, /no lockfile in/);
     assert.match((await go({ 'yarn.lock': '' }, { lockfile: 'yarn.lock' })).problem, /none that this action reads/);
     assert.match((await go({}, { lockfile: 'gone.txt' })).problem, /does not exist/);
-    assert.match((await go({}, { lockfile: '/etc/hosts.txt/../hosts' })).problem, /does not exist|outside/);
     await assert.rejects(go({}, { lockfile: 'x', ecosystem: 'npm' }), /lockfile says what to generate/);
 
     // uv is not told which uv.lock to read, so another one cannot be named.
@@ -851,6 +851,32 @@ const cases = {
     assert.equal((await go({ 'pdm.lock': table['pdm.lock'] }, { m: range('six>=2', { pdm: { resolution: { overrides: { six: '1.17.0' } } } }) })).problem, undefined);
     old.tool.poetry.dependencies = { requests: '^2', six: '^2' };
     assert.match((await go({ 'poetry.lock': table['poetry.lock'] }, { m: old })).problem, /six 1\.17\.0 \(pyproject\.toml: \^2\)/);
+
+    // What uv is told to replace, leave out, or take from elsewhere.
+    const uv = (tool, dependencies = ['six>=2', 'idna']) => ({ project: { ...manifest.project, dependencies }, tool: { uv: tool } });
+    const uvGo = async (m, root) => {
+      const ws = write(sandbox(), { 'uv.lock': '', 'pyproject.toml': `[project]\nname = "root"\nversion = "1"\n#JSON ${JSON.stringify(root ?? {})}`, 'app/pyproject.toml': pyproject(m) });
+      const warnings = [];
+      const listed = bomOf({ name: 'acme', version: '1.0' }, [{ name: 'six', version: '1.17.0' }]);
+      const result = await planned(ws, { ecosystem: 'pypi', workingDirectory: 'app' }, { bom: listed, warn: (w) => warnings.push(w) });
+      return { problem: result.problems[0], warnings };
+    };
+    assert.match((await uvGo(uv({}, ['six>=2']))).problem, /does not allow: six/);
+    assert.match((await uvGo(uv({}, ['six', 'idna']))).problem, /does not list idna/);
+    const told = { 'override-dependencies': ['six==1.17.0'], 'exclude-dependencies': ['idna'] };
+    assert.equal((await uvGo(uv(told))).problem, undefined);
+    assert.equal((await uvGo(uv({}), uv(told))).problem, undefined, 'the root of a workspace says it for its members');
+    for (const from of [{ path: 'lib' }, { workspace: true }, [{ git: 'x', marker: 'y' }]]) assert.equal((await uvGo(uv({ sources: { Six: from } }, ['six>=2']))).problem, undefined);
+    assert.match((await uvGo(uv({ sources: { six: { index: 'x' } } }, ['six>=2']))).problem, /does not allow/);
+    assert.match((await uvGo(uv({}, ['six', "colorama; sys_platform == 'win32'"]))).warnings[0], /does not list colorama, which pyproject\.toml requires for some platforms/);
+    old.tool.poetry.dependencies = { Python: '^3.10', six: '^1' };
+    assert.equal((await go({ 'poetry.lock': table['poetry.lock'] }, { m: old })).problem, undefined);
+
+    // Found or named, a link does not lead out of the workspace.
+    const outside = write(sandbox(), { 'pdm.lock': table['pdm.lock'] });
+    const linked = write(sandbox(), { 'pyproject.toml': pyproject() });
+    fs.symlinkSync(path.join(outside, 'pdm.lock'), path.join(linked, 'pdm.lock'));
+    for (const lockfile of ['', 'pdm.lock']) assert.match((await planned(linked, { ecosystem: 'pypi', lockfile })).problems[0], /outside the workspace/);
 
     // Behind the manifest.
     const more = { project: { ...manifest.project, dependencies: ['requests', 'Flask_X>=1', "tomli; python_version < '3.11'"] } };
@@ -891,7 +917,16 @@ const cases = {
       assert.match(problem, /line 2 of req\/r\.txt/);
       assert.doesNotMatch(problem, new RegExp(SECRET));
     }
+    // pip freeze, after `pip install -e .`, and as PowerShell saves it.
+    const frozen = await go({ 'req/r.txt': `-e git+https://u:${SECRET}@x.example/app@02e43bf7#egg=acme\n-e git+https://x.example/b@1#subdirectory=x&egg=Other_One\n-e ..\nsix==1\n` });
+    assert.deepEqual(names(frozen), ['other-one@source', 'six@1']);
+    assert.doesNotMatch(JSON.stringify(frozen.bom), new RegExp(SECRET));
+    for (const swap of [false, true]) {
+      const bytes = Buffer.from('\ufeffsix==1\r\n', 'utf16le');
+      assert.deepEqual(names(await go({ 'req/r.txt': swap ? bytes.swap16() : bytes })), ['six@1']);
+    }
     const start = Date.now();
+    assert.match((await go({ 'req/r.txt': `a==1${' '.repeat(5e4)}x\n` })).problem, /does not name one version/);
     assert.match((await go({ 'req/r.txt': `a${'-'.repeat(1e5)}b\n` })).problem, /does not name one version/);
     assert.ok(Date.now() - start < 2000);
 
@@ -906,6 +941,11 @@ const cases = {
     const r = await planned(root, { ecosystem: 'pypi' }, { fail: `error at line 5: url = "https://u:${SECRET}@h.example/a.whl?sig=${SECRET}"` });
     assert.match(r.problems[0], /line 5: url = "https:\/\/h\.example\/a\.whl"/);
     assert.doesNotMatch(r.problems[0], new RegExp(SECRET));
+    for (const fail of [`at https://u:it's/${SECRET}@h.example/a`, `TOML parse error\n  |\n7 | password = "${SECRET}"\n  |  ^\nunknown field`, `x = "https://u:${SECRET}@h.example"${'\n' + 'y'.repeat(1480)}`]) {
+      const [problem] = (await planned(root, { ecosystem: 'pypi' }, { fail })).problems;
+      assert.match(problem, /generator\.js failed/);
+      assert.doesNotMatch(problem, new RegExp(SECRET.slice(-8)));
+    }
   },
 
   'version ranges are read as PEP 440 and Poetry have them'() {
