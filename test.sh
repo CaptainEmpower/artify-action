@@ -258,8 +258,196 @@ t_token_only_is_refused_when_credential_cannot_bypass_client_config() {
   run 1 ECOSYSTEM=docker REGISTRY_URL=https://docker.artify.monster EXPORT=token-only &&
     grep -q "not available for docker" "$sandbox/stderr" && exported_nothing &&
   run 1 ECOSYSTEM=generic REGISTRY_URL=https://generic.artify.monster EXPORT=token-only &&
-    grep -q "not available for generic" "$sandbox/stderr" && exported_nothing
+    grep -q "not available for generic" "$sandbox/stderr" && exported_nothing || return 1
+  local eco
+  for eco in agent cocoapods helm; do
+    run 1 "ECOSYSTEM=$eco" "REGISTRY_URL=https://$eco.artify.monster" EXPORT=token-only &&
+      grep -q "not available for $eco" "$sandbox/stderr" && exported_nothing || return 1
+  done
 }
+
+# The other registries. What these write was also checked once against each real
+# client (go, tofu, gem, bundle, composer, conan, dotnet, conda, micromamba,
+# helm, R, ansible-galaxy, huggingface_hub) and a local copy of each registry;
+# the cases below pin that output.
+
+# stub <name>... ; puts commands on a PATH of their own that record their
+# arguments and standard input in $stubs/log. STUB_FAIL makes the calls whose
+# arguments it matches fail.
+stub() {
+  local name
+  stubs="$(mktemp -d)"
+  for name in "$@"; do
+    printf '%s\n' '#!/usr/bin/env bash' \
+      "echo \"$name \$*\" >> '$stubs/log'" \
+      "case \" \$* \" in *--password-stdin*) echo \"stdin \$(cat)\" >> '$stubs/log' ;; esac" \
+      'if [ -n "${STUB_FAIL:-}" ] && [[ "$*" == $STUB_FAIL ]]; then exit 1; fi' > "$stubs/$name"
+    chmod +x "$stubs/$name"
+  done
+}
+# A PATH with the shell's own tools and none of the clients, wherever the
+# runner has them.
+bare_path() {
+  local tool
+  stubs="$(mktemp -d)"
+  for tool in bash cat awk mktemp mv rm tr; do ln -s "$(command -v "$tool")" "$stubs/$tool"; done
+}
+
+t_ansible() {
+  run 0 ECOSYSTEM=ansible REGISTRY_URL=https://ansible.artify.monster/t/acme &&
+    expect_file "$sandbox/github_env" "ANSIBLE_GALAXY_SERVER_LIST=artify
+ANSIBLE_GALAXY_SERVER_ARTIFY_URL=https://ansible.artify.monster/t/acme/
+ANSIBLE_GALAXY_SERVER_ARTIFY_TOKEN=tok123"
+}
+t_ansible_and_go_need_the_tenant_in_the_url() {
+  local eco url
+  for eco in ansible go; do
+    for url in "https://$eco.artify.monster" "https://$eco.artify.monster/"; do
+      run 1 "ECOSYSTEM=$eco" "REGISTRY_URL=$url" && grep -q "needs the tenant for $eco" "$sandbox/stderr" &&
+        [ ! -e "$sandbox/.netrc" ] && exported_nothing || return 1
+    done
+  done
+}
+t_go_puts_artify_before_the_public_proxy_and_the_token_in_netrc() {
+  run 0 ECOSYSTEM=go REGISTRY_URL=https://go.artify.monster/acme/ &&
+    expect_file "$sandbox/github_env" "GOPROXY=https://go.artify.monster/acme,https://proxy.golang.org,direct" &&
+    expect_file "$sandbox/.netrc" "machine go.artify.monster login token password tok123" &&
+    [ "$(file_mode "$sandbox/.netrc")" = 600 ]
+}
+t_token_only_go_writes_the_credential_and_no_proxy() {
+  run 0 ECOSYSTEM=go REGISTRY_URL=https://go.artify.monster/acme EXPORT=token-only && exported_nothing &&
+    expect_file "$sandbox/.netrc" "machine go.artify.monster login token password tok123"
+}
+t_conda() {
+  run 0 ECOSYSTEM=conda REGISTRY_URL=https://conda.artify.monster/ &&
+    expect_file "$sandbox/github_env" "ARTIFY_CONDA_CHANNEL=https://conda.artify.monster" &&
+    expect_file "$sandbox/.netrc" "machine conda.artify.monster login token password tok123" &&
+    [ "$(file_mode "$sandbox/.netrc")" = 600 ]
+}
+t_netrc_replaces_our_entry_and_keeps_the_others() {
+  local file; file="$(mktemp)"
+  printf 'machine github.com login me password x\nmachine conda.artify.monster login token password old\nmachine conda.artify.monster.example login token password y\n' > "$file"
+  run 0 ECOSYSTEM=conda REGISTRY_URL=https://conda.artify.monster:8443 "NETRC=$file" && [ ! -e "$sandbox/.netrc" ] &&
+    expect_file "$file" "machine conda.artify.monster login token password tok123
+machine github.com login me password x
+machine conda.artify.monster.example login token password y" && [ "$(file_mode "$file")" = 600 ]
+}
+t_huggingface() {
+  run 0 ECOSYSTEM=huggingface REGISTRY_URL=https://huggingface.artify.monster/ &&
+    expect_file "$sandbox/github_env" "HF_ENDPOINT=https://huggingface.artify.monster
+HF_TOKEN=tok123"
+}
+t_rhub() {
+  run 0 ECOSYSTEM=rhub REGISTRY_URL=https://rhub.artify.monster/ &&
+    expect_file "$sandbox/github_env" "ARTIFY_RHUB_URL=https://rhub.artify.monster
+ARTIFY_RHUB_TOKEN=tok123"
+}
+t_rubygems_names_the_bundler_variable_after_the_host() {
+  run 0 ECOSYSTEM=rubygems REGISTRY_URL=https://ruby-gems.artify.monster:8443/ &&
+    expect_file "$sandbox/github_env" "RUBYGEMS_HOST=https://ruby-gems.artify.monster:8443
+GEM_HOST_API_KEY=tok123
+BUNDLE_RUBY___GEMS__ARTIFY__MONSTER=token:tok123"
+}
+t_terraform_names_the_variable_after_the_host() {
+  run 0 ECOSYSTEM=terraform REGISTRY_URL=https://tf-modules.artify.monster/ &&
+    expect_file "$sandbox/github_env" "TF_TOKEN_tf__modules_artify_monster=tok123"
+}
+t_terraform_rejects_a_host_with_a_port() {
+  run 1 ECOSYSTEM=terraform REGISTRY_URL=https://terraform.example:8443 && grep -q "with a port" "$sandbox/stderr" && exported_nothing
+}
+t_packagist() {
+  run 0 ECOSYSTEM=packagist REGISTRY_URL=https://packagist.artify.monster &&
+    expect_file "$sandbox/github_env" 'COMPOSER_AUTH={"http-basic":{"packagist.artify.monster":{"username":"token","password":"tok123"}}}'
+}
+t_packagist_keeps_the_credentials_already_in_composer_auth() {
+  run 0 ECOSYSTEM=packagist REGISTRY_URL=https://packagist.artify.monster \
+    'COMPOSER_AUTH={"github-oauth":{"github.com":"gh"},"http-basic":{"other.example":{"username":"u","password":"p"}}}' &&
+    expect_file "$sandbox/github_env" 'COMPOSER_AUTH={"github-oauth":{"github.com":"gh"},"http-basic":{"other.example":{"username":"u","password":"p"},"packagist.artify.monster":{"username":"token","password":"tok123"}}}'
+}
+t_packagist_rejects_a_composer_auth_it_cannot_add_to() {
+  local value
+  for value in '{broken' '"text"'; do
+    run 1 ECOSYSTEM=packagist REGISTRY_URL=https://packagist.artify.monster "COMPOSER_AUTH=$value" &&
+      grep -q "not a JSON object" "$sandbox/stderr" && exported_nothing || return 1
+  done
+}
+t_conan_adds_the_remote_first_and_logs_in_to_it_alone() {
+  stub conan
+  run 0 ECOSYSTEM=conan REGISTRY_URL=https://conan.artify.monster/ "PATH=$stubs:$PATH" &&
+    expect_file "$stubs/log" "conan remote add artify https://conan.artify.monster --index 0 --force" &&
+    expect_file "$sandbox/github_env" "CONAN_LOGIN_USERNAME_ARTIFY=token
+CONAN_PASSWORD_ARTIFY=tok123"
+}
+t_helm_passes_the_token_on_stdin() {
+  stub helm
+  run 0 ECOSYSTEM=helm REGISTRY_URL=https://helm.artify.monster "PATH=$stubs:$PATH" && exported_nothing &&
+    expect_file "$stubs/log" "helm repo add artify https://helm.artify.monster --username token --password-stdin --force-update
+stdin tok123"
+}
+t_nuget_keeps_the_token_off_the_command_line() {
+  local url=https://nuget.artify.monster/t/acme/v3/index.json
+  local env='NuGetPackageSourceCredentials_artify=Username=token;Password=tok123;ValidAuthenticationTypes=Basic'
+  stub dotnet
+  run 0 ECOSYSTEM=nuget REGISTRY_URL=https://nuget.artify.monster/t/acme "PATH=$stubs:$PATH" &&
+    expect_file "$stubs/log" "dotnet nuget add source $url --name artify" && expect_file "$sandbox/github_env" "$env" || return 1
+  # Added by an earlier step or by the repository's own config.
+  stub dotnet
+  run 0 ECOSYSTEM=nuget REGISTRY_URL=https://nuget.artify.monster/t/acme "PATH=$stubs:$PATH" 'STUB_FAIL=nuget add *' &&
+    expect_file "$stubs/log" "dotnet nuget add source $url --name artify
+dotnet nuget update source artify --source $url" && expect_file "$sandbox/github_env" "$env"
+}
+t_a_client_that_fails_exports_no_token() {
+  stub conan dotnet helm
+  local eco
+  for eco in conan nuget helm; do
+    run 1 "ECOSYSTEM=$eco" "REGISTRY_URL=https://$eco.artify.monster" "PATH=$stubs:$PATH" 'STUB_FAIL=*' && exported_nothing || return 1
+  done
+}
+t_a_missing_client_is_named() {
+  bare_path
+  local pair
+  for pair in conan:conan nuget:dotnet helm:helm; do
+    run 1 "ECOSYSTEM=${pair%:*}" "REGISTRY_URL=https://${pair%:*}.artify.monster" "PATH=$stubs" &&
+      grep -q "needs \`${pair#*:}\` on the PATH" "$sandbox/stderr" && exported_nothing || return 1
+  done
+}
+t_token_only_needs_no_client() {
+  bare_path
+  run 0 ECOSYSTEM=conan REGISTRY_URL=https://conan.artify.monster EXPORT=token-only "PATH=$stubs" &&
+    expect_file "$sandbox/github_env" "CONAN_LOGIN_USERNAME_ARTIFY=token
+CONAN_PASSWORD_ARTIFY=tok123" &&
+    run 0 ECOSYSTEM=nuget REGISTRY_URL=https://nuget.artify.monster/t/acme EXPORT=token-only "PATH=$stubs" &&
+    expect_file "$sandbox/github_env" 'NuGetPackageSourceCredentials_artify=Username=token;Password=tok123;ValidAuthenticationTypes=Basic'
+}
+t_agent_and_cocoapods_name_only_the_url() {
+  run 0 ECOSYSTEM=agent REGISTRY_URL=https://agents.artify.monster/t/acme/ &&
+    expect_file "$sandbox/github_env" "ARTIFY_AGENT_URL=https://agents.artify.monster/t/acme" &&
+    run 0 ECOSYSTEM=cocoapods REGISTRY_URL=https://cocoapods.artify.monster/ &&
+    expect_file "$sandbox/github_env" "ARTIFY_COCOAPODS_URL=https://cocoapods.artify.monster"
+}
+t_path_prefix_appends_the_ecosystem() {
+  run 0 ECOSYSTEM=huggingface REGISTRY_URL=https://api.example/t/acme LAYOUT=path-prefix &&
+    grep -qx 'HF_ENDPOINT=https://api.example/t/acme/huggingface' "$sandbox/github_env" &&
+    run 0 ECOSYSTEM=go REGISTRY_URL=https://api.example LAYOUT=path-prefix &&
+    grep -q '^GOPROXY=https://api.example/go,' "$sandbox/github_env"
+}
+t_rejects_white_space_in_the_url() {
+  run 1 ECOSYSTEM=huggingface "REGISTRY_URL=https://huggingface.artify.monster
+PATH=/evil" && grep -q "contains white space" "$sandbox/stderr" && exported_nothing
+}
+# One list in three places: what configure.sh takes, what it says it takes, and
+# what action.yml and README.md document.
+t_every_ecosystem_is_documented() {
+  local eco all
+  all="$(sed -n 's/.*(expected \(agent.*\) or \(.*\))"$/\1, \2/p' "$here/configure.sh" | tr -d ' ' | tr ',' '\n')"
+  [ "$(echo "$all" | wc -l)" -eq 19 ] || return 1
+  for eco in $all; do
+    grep -qE "^  ([a-z]+ \| )*$eco( \| [a-z]+)*\)$" "$here/configure.sh" || { echo "  no branch for $eco"; return 1; }
+    awk '/^  ecosystem:/{a=1;next} /^  [a-z]/{a=0} a' "$here/action.yml" | grep -qw "$eco" || { echo "  $eco is not in action.yml"; return 1; }
+    [ "$(grep -cE "^\| \`?$eco\`? +\|" "$here/README.md")" -ge 2 ] || { echo "  $eco is not in both README tables"; return 1; }
+  done
+}
+
 # `false` means the action skips the step entirely, so configure.sh never sees
 # it; a caller passing it here is confused and is told so.
 t_configure_rejects_an_export_it_should_never_be_given() {

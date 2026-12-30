@@ -4,7 +4,9 @@
 # script so tests can run it with fixed inputs (see test.sh).
 #
 # Inputs (environment):
-#   ECOSYSTEM     npm | pypi | cargo | maven | docker | generic
+#   ECOSYSTEM     agent | ansible | cargo | cocoapods | conan | conda | docker |
+#                 generic | go | helm | huggingface | maven | npm | nuget |
+#                 packagist | pypi | rhub | rubygems | terraform
 #   REGISTRY_URL  the registry base URL (see LAYOUT)
 #   LAYOUT        subdomain (default) | path-prefix
 #   NPM_SCOPE     optional npm scope, e.g. @acme
@@ -15,20 +17,24 @@
 #                 writes no client config file and runs no CLI login: it only
 #                 delivers the credential where the ecosystem's client reads it
 #                 ($CARGO_HOME/credentials.toml + static provider env for cargo;
-#                 env vars for pypi and maven), leaving config files such as
-#                 config.toml to the caller. For the ecosystems whose credential
-#                 lives inside the client config file itself (npm) or a CLI
-#                 login (docker), and for generic, whose only credential is
+#                 ~/.netrc for go and conda; env vars for the others), leaving
+#                 config files such as config.toml to the caller. For the
+#                 ecosystems whose credential lives inside the client config
+#                 file itself (npm, helm) or a CLI login (docker), and for
+#                 agent, cocoapods and generic, whose only credential is
 #                 ARTIFY_TOKEN itself, token-only is refused rather than
 #                 silently doing nothing.
-#   HOME, CARGO_HOME (optional), GITHUB_ENV
+#   HOME, GITHUB_ENV, and optionally CARGO_HOME, NETRC, COMPOSER_AUTH
+#
+# Where a client names its registries, this one is called `artify`: the server
+# (ansible), remote (conan), repository (helm) or source (nuget).
 #
 # Layouts:
 #   subdomain    One host per ecosystem, the registry at its root. This is how
 #                artify.monster is deployed: https://npm.artify.monster,
 #                https://cargo.artify.monster, https://pypi.artify.monster,
 #                https://maven.artify.monster.
-#   path-prefix  One base URL with /npm/, /pypi/, /cargo/, /maven/ under it, as
+#   path-prefix  One base URL with /<ecosystem>/ (/npm/, /pypi/, ...) under it, as
 #                tenant-scoped routes (/t/<tenant>/<ecosystem>/*) lay them out. Pass the base, e.g. https://api.example/t/acme.
 set -euo pipefail
 
@@ -52,6 +58,10 @@ die() {
 case "$REGISTRY_URL" in
   https://*|http://*) ;;
   *) die "registry-url must start with https:// (got '$REGISTRY_URL')" ;;
+esac
+# It ends up in $GITHUB_ENV lines and in files whose fields a space separates.
+case "$REGISTRY_URL" in
+  *[[:space:]]*) die "registry-url contains white space (got '$REGISTRY_URL')" ;;
 esac
 case "$ARTIFY_TOKEN" in
   *$'\n'*|*$'\r'*) die "the token contains a line break" ;;
@@ -87,6 +97,40 @@ ecosystem_url() {
     path-prefix) printf '%s/%s/' "$base" "$1" ;;
     *) die "unknown layout '$LAYOUT' (expected subdomain or path-prefix)" ;;
   esac
+}
+
+set_env() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_ENV"; }
+
+# The registry names the tenant in its path, and answers 404 without it. Only a
+# host's root is certain to be wrong; path-prefix always has a path.
+require_tenant_path() {
+  local url; url="$(ecosystem_url "$ECOSYSTEM")"
+  case "${url#*://}" in
+    */?*) ;;
+    *) die "registry-url needs the tenant for $ECOSYSTEM, e.g. $1 (got '$REGISTRY_URL')" ;;
+  esac
+}
+
+# The credential for the clients that read ~/.netrc, for this host only. Ours
+# goes first because the first entry for a host wins; one written by an earlier
+# run (always this exact single-line form) is replaced, any other is kept.
+write_netrc() {
+  local file="${NETRC:-$HOME/.netrc}" machine="${host%%:*}"
+  (
+    umask 077
+    tmp="$(mktemp "$file.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    printf 'machine %s login token password %s\n' "$machine" "$ARTIFY_TOKEN" > "$tmp"
+    if [ -f "$file" ]; then
+      awk -v ours="machine $machine login token password " 'index($0, ours) != 1' "$file" >> "$tmp"
+    fi
+    mv -f "$tmp" "$file"
+    trap - EXIT
+  )
+}
+
+require_command() {
+  command -v "$1" > /dev/null 2>&1 || die "ecosystem $ECOSYSTEM needs \`$1\` on the PATH: install it in an earlier step"
 }
 
 # Write or replace [registries.<name>] in $CARGO_HOME/credentials.toml (or
@@ -205,8 +249,120 @@ case "$ECOSYSTEM" in
     no_token_only "it has no client of its own, so its only credential is ARTIFY_TOKEN, which token-only does not export; use export: false and read the \`token\` output"
     echo "ARTIFY_REGISTRY_URL=${base}" >> "$GITHUB_ENV"
     ;;
+  agent | cocoapods)
+    # Plain HTTP with a Bearer token, like generic: agent-service has no client
+    # of its own, and `pod` cannot read a private registry with a credential.
+    no_token_only "requests to it carry ARTIFY_TOKEN, which token-only does not export; use export: false and read the \`token\` output"
+    url="$(ecosystem_url "$ECOSYSTEM")"
+    case "$ECOSYSTEM" in
+      agent) set_env ARTIFY_AGENT_URL "${url%/}" ;;
+      cocoapods) set_env ARTIFY_COCOAPODS_URL "${url%/}" ;;
+    esac
+    ;;
+  ansible)
+    # All environment, so token-only writes the same. The list names artify
+    # alone on purpose: with a second server, ansible-galaxy installs the
+    # highest version found on either, so a public collection could replace a
+    # private one of the same name.
+    require_tenant_path https://ansible.artify.monster/t/acme
+    url="$(ecosystem_url ansible)"
+    set_env ANSIBLE_GALAXY_SERVER_LIST artify
+    set_env ANSIBLE_GALAXY_SERVER_ARTIFY_URL "$url"
+    set_env ANSIBLE_GALAXY_SERVER_ARTIFY_TOKEN "$ARTIFY_TOKEN"
+    ;;
+  conan)
+    # Conan logs in by itself with these, for the remote named artify only.
+    if ! token_only; then
+      require_command conan
+      url="$(ecosystem_url conan)"
+      # First, so a private package wins over one of the same name elsewhere.
+      conan remote add artify "${url%/}" --index 0 --force
+    fi
+    set_env CONAN_LOGIN_USERNAME_ARTIFY token
+    set_env CONAN_PASSWORD_ARTIFY "$ARTIFY_TOKEN"
+    ;;
+  conda)
+    # conda, mamba and micromamba read ~/.netrc, so the channel URL holds no
+    # token. Which channels to use, and their order, stays with the caller.
+    url="$(ecosystem_url conda)"
+    write_netrc
+    set_env ARTIFY_CONDA_CHANNEL "${url%/}"
+    ;;
+  go)
+    # go takes the credential for a proxy from ~/.netrc.
+    require_tenant_path https://go.artify.monster/acme
+    url="$(ecosystem_url go)"
+    write_netrc
+    if ! token_only; then
+      # Go's own default list behind it: go asks the next one only after a 404 or
+      # 410, so a refused token stops there.
+      set_env GOPROXY "${url%/},https://proxy.golang.org,direct"
+    fi
+    ;;
+  helm)
+    no_token_only "helm keeps the credential in repositories.yaml beside the repository; use export: false and run \`helm repo add\` yourself with the \`token\` output"
+    require_command helm
+    url="$(ecosystem_url helm)"
+    printf '%s' "$ARTIFY_TOKEN" | helm repo add artify "${url%/}" --username token --password-stdin --force-update
+    ;;
+  huggingface)
+    # All environment, so token-only writes the same.
+    url="$(ecosystem_url huggingface)"
+    set_env HF_ENDPOINT "${url%/}"
+    set_env HF_TOKEN "$ARTIFY_TOKEN"
+    ;;
+  nuget)
+    # NuGet reads the credential of the source `artify` from this variable, for
+    # restore and push, so it is in no config file and on no command line.
+    if ! token_only; then
+      require_command dotnet
+      url="$(ecosystem_url nuget)v3/index.json"
+      dotnet nuget add source "$url" --name artify > /dev/null 2>&1 ||
+        dotnet nuget update source artify --source "$url"
+    fi
+    set_env NuGetPackageSourceCredentials_artify "Username=token;Password=${ARTIFY_TOKEN};ValidAuthenticationTypes=Basic"
+    ;;
+  packagist)
+    # All environment, so token-only writes the same; composer.json names the
+    # repository. COMPOSER_AUTH holds the credentials for every host, so one
+    # that is already set (a GitHub token, say) is added to.
+    auth="{\"http-basic\":{\"${host}\":{\"username\":\"token\",\"password\":\"${ARTIFY_TOKEN}\"}}}"
+    if [ -n "${COMPOSER_AUTH:-}" ]; then
+      require_command jq
+      auth="$(printf '%s\n%s' "$COMPOSER_AUTH" "$auth" | jq -cse 'if length == 2 and (.[0] | type) == "object" then .[0] * .[1] else error end' 2> /dev/null)" ||
+        die "COMPOSER_AUTH is already set and is not a JSON object"
+    fi
+    set_env COMPOSER_AUTH "$auth"
+    ;;
+  rhub)
+    # R has no setting for a credential: the caller passes it as a header (see
+    # README.md). Both are environment variables, so token-only writes the same.
+    url="$(ecosystem_url rhub)"
+    set_env ARTIFY_RHUB_URL "${url%/}"
+    set_env ARTIFY_RHUB_TOKEN "$ARTIFY_TOKEN"
+    ;;
+  rubygems)
+    # All environment, so token-only writes the same. gem push, yank and owner
+    # use the first two; Bundler the third, whose name is the host (. is __ and
+    # - is ___), so a Gemfile names the source without a credential.
+    url="$(ecosystem_url rubygems)"
+    machine="${host%%:*}"
+    machine="${machine//-/___}"; machine="${machine//./__}"
+    set_env RUBYGEMS_HOST "${url%/}"
+    set_env GEM_HOST_API_KEY "$ARTIFY_TOKEN"
+    set_env "BUNDLE_$(printf '%s' "$machine" | tr '[:lower:]' '[:upper:]')" "token:${ARTIFY_TOKEN}"
+    ;;
+  terraform)
+    # Terraform 1.2 and later and OpenTofu read the credential for a host from a
+    # variable named after it (. is _ and - is __), so token-only writes the same.
+    case "$host" in
+      *:*) die "terraform reads no credential from the environment for a host with a port (got '$host')" ;;
+    esac
+    machine="${host//-/__}"
+    set_env "TF_TOKEN_${machine//./_}" "$ARTIFY_TOKEN"
+    ;;
   *)
-    die "unknown ecosystem '$ECOSYSTEM' (expected npm, pypi, cargo, maven, docker or generic)"
+    die "unknown ecosystem '$ECOSYSTEM' (expected agent, ansible, cargo, cocoapods, conan, conda, docker, generic, go, helm, huggingface, maven, npm, nuget, packagist, pypi, rhub, rubygems or terraform)"
     ;;
 esac
 
