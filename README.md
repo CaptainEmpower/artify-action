@@ -47,7 +47,7 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | nuget     | `https://nuget.artify.monster/t/<tenant>` | source `artify` and its `NuGetPackageSourceCredentials_artify` |
 | packagist | `https://packagist.artify.monster` | **Refused for now**: its registry takes only API keys (see below) |
 | rhub      | `https://rhub.artify.monster`   | `ARTIFY_RHUB_URL`, `ARTIFY_RHUB_TOKEN`                      |
-| rubygems  | `https://rubygems.artify.monster` | `RUBYGEMS_HOST`, the host's key in `~/.gem/credentials` (`0600`), and Bundler's `BUNDLE_RUBYGEMS__ARTIFY__MONSTER` |
+| rubygems  | `https://rubygems.artify.monster` | `RUBYGEMS_HOST`, the host's key in `~/.gem/credentials` (`0600`; or in `~/.local/share/gem/credentials` when gem uses that), and Bundler's `BUNDLE_RUBYGEMS__ARTIFY__MONSTER` |
 | terraform | `https://terraform.artify.monster` | `TF_TOKEN_terraform_artify_monster`, for Terraform 1.2 and later and OpenTofu; no path in the URL, and no `layout: path-prefix` |
 | cocoapods | `https://cocoapods.artify.monster` | `ARTIFY_COCOAPODS_URL`                                   |
 | agent     | `https://agents.artify.monster/t/<tenant>` | `ARTIFY_AGENT_URL`                               |

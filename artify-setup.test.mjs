@@ -95,6 +95,17 @@ test('npm: no scope, a trailing slash, an empty layout, and an .npmrc that exist
   assert.equal(r.file('.npmrc'), 'fund=false\nregistry=https://npm.artify.monster/\n//npm.artify.monster/:_authToken=tok123\n');
   r.isPrivate('.npmrc');
 });
+test('npm: the token is never in a file that others can read', () => {
+  const chmod = fs.chmodSync;
+  const seen = [];
+  fs.chmodSync = (file, mode) => { seen.push(fs.readFileSync(file, 'utf8')); chmod(file, mode); };
+  try {
+    ok(on('npm'), { files: { '.npmrc': 'fund=false' } });
+  } finally {
+    fs.chmodSync = chmod;
+  }
+  assert.ok(!seen.join().includes('tok123'));
+});
 test('npm: path-prefix keeps the base path in the auth key', () => {
   const r = ok({ ECOSYSTEM: 'npm', REGISTRY_URL: 'https://api.example/t/acme', LAYOUT: 'path-prefix', NPM_SCOPE: '@acme' });
   assert.equal(r.file('.npmrc'), '@acme:registry=https://api.example/t/acme/npm/\n//api.example/t/acme/npm/:_authToken=tok123\n');
@@ -232,6 +243,21 @@ test('go with a port writes both names go may look for, once', () => {
   const { home } = ok(inputs);
   assert.equal(ok(inputs, { home }).file('.netrc'), 'machine go.example:8443 login token password tok123\nmachine go.example login token password tok123\n');
 });
+// Without the blank line that ends a macro, Python and conda refuse the file.
+test('netrc: keeps a macro at the end of the file whole', () => {
+  const r = ok(on('conda'), { files: { '.netrc': 'machine a.example login a password b\nmacdef init\ncd /pub\n\n' } });
+  assert.equal(r.file('.netrc'), 'machine conda.artify.monster login token password tok123\nmachine a.example login a password b\nmacdef init\ncd /pub\n\n');
+});
+// Each client reads one of the two files, so a new one must not hide the other.
+test('netrc: a new file on Windows starts with the entries of the other', () => {
+  const own = 'machine git.example login u password p\n';
+  const go = ok(GO, { platform: 'win32', files: { '.netrc': own } });
+  assert.equal(go.file('_netrc'), `machine go.artify.monster login token password tok123\n${own}`);
+  assert.equal(go.file('.netrc'), own);
+  const conda = ok(on('conda'), { platform: 'win32', files: { _netrc: own } });
+  assert.equal(conda.file('.netrc'), `machine conda.artify.monster login token password tok123\n${own}`);
+  assert.ok(!ok(on('conda'), { files: { _netrc: own } }).file('.netrc').includes('git.example'));
+});
 test('go on Windows reads _netrc, and conda reads .netrc there too', () => {
   const go = ok(GO, { platform: 'win32' });
   assert.ok(go.exists('_netrc') && !go.exists('.netrc'));
@@ -313,6 +339,17 @@ test('rubygems keeps the other keys, and warns of a key that would win', () => {
   const r = ok(on('rubygems', { GEM_HOST_API_KEY: 'other' }), { files: { '.gem/credentials': before } });
   assert.equal(r.file('.gem/credentials'), '---\n:rubygems_api_key: x\nhttps://rubygems.artify.monster.example: y\nhttps://rubygems.artify.monster: tok123\n');
   assert.match(r.logged[0], /^::warning::GEM_HOST_API_KEY is set/);
+});
+test('rubygems uses the XDG file when that is the one gem reads', () => {
+  const own = '---\n:rubygems_api_key: mine\n';
+  const xdg = '.local/share/gem/credentials';
+  const r = ok(on('rubygems'), { files: { [xdg]: own } });
+  assert.ok(!r.exists('.gem'));
+  assert.equal(r.file(xdg), `${own}https://rubygems.artify.monster: tok123\n`);
+  r.isPrivate(xdg);
+  const both = ok(on('rubygems'), { files: { [xdg]: own, '.gem/credentials': '---\n' } });
+  assert.equal(both.file(xdg), own);
+  assert.match(both.file('.gem/credentials'), /tok123/);
 });
 test('terraform names the variable after the host, and refuses what it cannot address', () => {
   assert.deepEqual(ok({ ECOSYSTEM: 'terraform', REGISTRY_URL: 'https://tf-modules.artify.monster/' }).exported, { TF_TOKEN_tf__modules_artify_monster: 'tok123' });

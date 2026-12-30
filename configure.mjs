@@ -28,12 +28,6 @@ const fail = (message) => {
 const readIfPresent = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
 const lines = (text) => text.replace(/(\r?\n)+$/, '').split(/\r?\n/);
 
-/** Add to a file that also holds the caller's own settings. */
-function append(file, text, mode) {
-  fs.appendFileSync(file, text);
-  if (mode !== undefined) fs.chmodSync(file, mode);
-}
-
 /**
  * Replace a credentials file, mode 0600, without a moment at which it is
  * readable by others or half written. A symbolic link is written through, so the
@@ -104,6 +98,7 @@ export function netrcWithout(text, machines) {
     if (expected === 'machine') held += ' ';
     if (out || !dropped) kept.push(out);
   }
+  if (macro) kept.push(''); // without it Python, and so conda, refuses the file
   return kept.join('\n');
 }
 
@@ -217,14 +212,19 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
  * The credential for the clients that read ~/.netrc, for this host only. Any
  * entry the file has for the host is replaced: go and curl use the first one,
  * conda the last. Go 1.24 and later look for the port as well, the others don't.
- * On Windows go looks for _netrc first, and before 1.24 for nothing else.
+ * On Windows go looks for _netrc first, and before 1.24 for nothing else, and
+ * conda for .netrc first. Each reads one file only, so a new one starts with the
+ * entries of the other.
  */
 function writeNetrc({ env, ecosystem, home, host, hostname, token, platform }) {
   const go = ecosystem === 'go';
-  const file = env.NETRC || path.join(home, go && platform === 'win32' ? '_netrc' : '.netrc');
+  const [preferred, other] = go ? ['_netrc', '.netrc'] : ['.netrc', '_netrc'];
+  const inHome = path.join(home, platform === 'win32' ? preferred : '.netrc');
+  const file = env.NETRC || inHome;
+  const from = !env.NETRC && platform === 'win32' && !fs.existsSync(inHome) ? path.join(home, other) : file;
   const names = go && host !== hostname ? [host, hostname] : [hostname];
   const ours = names.map((name) => `machine ${name} login token password ${token}\n`).join('');
-  const others = netrcWithout(readIfPresent(file), names);
+  const others = netrcWithout(readIfPresent(from), names);
   writePrivate(file, others ? `${ours}${others}\n` : ours);
 }
 
@@ -260,7 +260,7 @@ const CLIENTS = {
     // .cargo/config.toml, and a second table written here would be a second
     // source of truth for the index URL.
     if (!tokenOnly) {
-      append(path.join(cargoHome, 'config.toml'), `[registries.${name}]\nindex = "sparse+${url}/"\n`);
+      fs.appendFileSync(path.join(cargoHome, 'config.toml'), `[registries.${name}]\nindex = "sparse+${url}/"\n`);
     }
     // Write the rotating token to credentials.toml (or legacy `credentials` when
     // present, matching Cargo's lookup order) rather than exporting
@@ -349,7 +349,9 @@ const CLIENTS = {
     const scope = env.NPM_SCOPE || '';
     if (scope && !/^@./s.test(scope)) fail(`scope must look like @name (got '${scope}')`);
     const registry = `${scope ? `${scope}:` : ''}registry=${url}/`;
-    append(path.join(home, '.npmrc'), `${registry}\n//${url.replace(/^https?:\/\//, '')}/:_authToken=${token}\n`, 0o600);
+    const file = path.join(home, '.npmrc');
+    const own = readIfPresent(file).replace(/([^\n])$/, '$1\n');
+    writePrivate(file, `${own}${registry}\n//${url.replace(/^https?:\/\//, '')}/:_authToken=${token}\n`);
   },
 
   // NuGet reads the credential of the source `artify` from this variable, for
@@ -418,7 +420,11 @@ const CLIENTS = {
   // a gemspec can name another one (allowed_push_host), so the token is not put
   // there.
   rubygems({ env, home, hostname, setEnv, log, url, token }) {
-    const file = path.join(home, '.gem', 'credentials');
+    // gem reads one file: ~/.gem/credentials, or without it the XDG one. A new
+    // ~/.gem/credentials would hide the keys in the other.
+    const usual = path.join(home, '.gem', 'credentials');
+    const xdg = path.join(env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'gem', 'credentials');
+    const file = !fs.existsSync(usual) && fs.existsSync(xdg) ? xdg : usual;
     const others = lines(readIfPresent(file) || '---').filter((line) => {
       const entry = line.replace(/["']/g, '');
       return !entry.startsWith(`${url}: `) && !entry.startsWith(`${url}/: `);
