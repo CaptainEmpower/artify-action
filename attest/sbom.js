@@ -17,10 +17,11 @@ const { fetchTool: pinnedTool } = require('./tools.js');
 const vex = require('./vex.js');
 const { readSboms } = require('./sbom-files.js');
 const { archives, assertCheckout } = require('./provenance.js');
+const { pypiSubject, pypiSboms } = require('./pypi.js');
 
 class ConfigError extends Error {}
 
-const SUPPORTED = new Set(['npm', 'cargo']);
+const SUPPORTED = new Set(['npm', 'cargo', 'pypi']);
 const LOCKFILES = {
   'npm-shrinkwrap.json': 'npm',
   'package-lock.json': 'npm',
@@ -287,6 +288,18 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool }) {
   }
 }
 
+// ----------------------------------------------------------------------- pypi
+
+function pypiSubjects(dir) {
+  try {
+    return [pypiSubject(dir)];
+  } catch (err) {
+    throw new ConfigError(err.message);
+  }
+}
+
+const GENERATE = { npm: npmSboms, cargo: cargoSboms, pypi: pypiSboms };
+
 // --------------------------------------------------------------------- common
 
 function commitTime(workspace) {
@@ -327,9 +340,9 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
-      ? "this action attests npm and cargo packages; attach to an agent package with `artify-cli attestation attach`"
+      ? "this action attests npm, cargo and pypi packages; attach to an agent package with `artify-cli attestation attach`"
       : `Artify's attestation store does not support ecosystem '${ecosystem}' yet, so nothing can be attached. ` +
-        'It supports npm and cargo; remove this step.');
+        'This action supports npm, cargo and pypi; remove this step.');
   }
   if (!/^[A-Za-z0-9_-]+$/.test(tenant)) throw new ConfigError(`tenant must be the <tenant> of your registry URL, /t/<tenant> (got '${tenant}')`);
   if (sbom !== 'true' && sbom !== 'false') throw new ConfigError(`sbom must be 'true' or 'false' (got '${sbom}')`);
@@ -354,8 +367,12 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
     throw new ConfigError("nothing to attach: sbom is 'false', and provenance-bundle, sign-provenance-files and vex-files are empty");
   }
   const wanted = packages.split(/[\s,]+/).filter(Boolean);
-  if (ecosystem === 'npm' && wanted.length > 0) {
-    throw new ConfigError('packages is for cargo workspaces; for npm use one step per package, with working-directory');
+  if (ecosystem !== 'cargo' && wanted.length > 0) {
+    throw new ConfigError(`packages is for cargo workspaces; for ${ecosystem} use one step per package, with working-directory`);
+  }
+  // A Python version is several files, and signing and VEX here know versions of one.
+  if (ecosystem === 'pypi' && (wantsProvenance || wantsVex)) {
+    throw new ConfigError(`${wantsProvenance ? 'sign-provenance-files' : 'vex-files'} is for npm and cargo; for pypi this action attaches SBOMs and a provenance-bundle`);
   }
   if (vexOnly && wanted.length > 0) {
     throw new ConfigError('vex-files alone go to every version the documents name; remove packages');
@@ -373,7 +390,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   const published = vexOnly || sbomsOnly;
   const env = ecosystem === 'cargo' && !published ? cargoEnv(home) : cleanEnv(home);
 
-  const found = published ? [] : ecosystem === 'npm' ? [npmSubject(dir)] : cargoSubjects(dir, wanted, env);
+  const found = published ? [] : ecosystem === 'npm' ? [npmSubject(dir)] : ecosystem === 'pypi' ? pypiSubjects(dir) : cargoSubjects(dir, wanted, env);
   const subjects = found.map(({ name, version }) => ({ name, version, documents: [] }));
   const problems = [];
   const attempt = async (what, fn) => {
@@ -394,7 +411,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
     });
   } else if (sbom === 'true') {
     await attempt('no SBOM was generated', async () => {
-      const boms = await (ecosystem === 'npm' ? npmSboms : cargoSboms)(found, { work, env, io, log, fetchTool, workspace: realWorkspace });
+      const boms = await GENERATE[ecosystem](found, { work, env, io, log, fetchTool, exec, workspace: realWorkspace });
       const timestamp = commitTime(dir);
       boms.forEach((bom, i) => {
         const file = path.join(work, `sbom-${i}.cdx.json`);

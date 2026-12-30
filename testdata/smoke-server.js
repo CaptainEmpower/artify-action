@@ -14,8 +14,8 @@
 //
 // GET: the registry's entry for @acme/ui, and a store in which version 1.2.0
 // already has the VEX document of testdata/attest/vex, signed by a workflow of
-// this repository, so sign-vex has nothing to sign for it. Version 1.1.0 has
-// what was PUT. Not logged.
+// this repository, so sign-vex has nothing to sign for it. Version 1.1.0, and
+// acme-py on pypi, have what was PUT. Not logged.
 'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
@@ -79,6 +79,7 @@ function attach(req, res, body) {
 
 const dist = { integrity: `sha512-${Buffer.alloc(64, 1).toString('base64')}` };
 const VERSION = '/t/acme/attestations/npm/%40acme%2Fui/1.2.0';
+const PYTHON = '/t/acme/attestations/pypi/acme-py/1.0.0b1';
 function lookUp(req, res) {
   if (req.headers.authorization !== 'Bearer smoke-token') return answer(res, 401, { error: 'unauthorized' });
   if (req.url === '/t/acme/@acme%2Fui') {
@@ -91,7 +92,7 @@ function lookUp(req, res) {
       verifiedIdentity: `https://github.com/${process.env.GITHUB_REPOSITORY}/.github/workflows/vex.yml@refs/heads/main`,
     }] });
   }
-  if (req.url === VERSION.replace('1.2.0', '1.1.0')) return answer(res, 200, { attestations: rows[req.url] ?? [] });
+  if ([VERSION.replace('1.2.0', '1.1.0'), PYTHON].includes(req.url)) return answer(res, 200, { attestations: rows[req.url] ?? [] });
   if (req.url === `${VERSION}/held`) {
     const predicate = JSON.parse(fs.readFileSync(path.join(__dirname, 'attest/vex/ms.openvex.json'), 'utf8'));
     const payload = Buffer.from(JSON.stringify({ predicate })).toString('base64');

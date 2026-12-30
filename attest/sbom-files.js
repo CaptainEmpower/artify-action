@@ -7,6 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { productOf } = require('./vex.js');
+const { versionOf } = require('./pypi.js');
 
 const SUFFIX = '.cdx.json';
 const MAX_BYTES = 25 * 1024 * 1024; // the store's own limit
@@ -40,7 +41,7 @@ function readSbom(file, label, ecosystem) {
   if (!Array.isArray(bom.components)) throw new Error(`${label} has no components list`);
   const { group, name, version, purl } = bom.metadata?.component ?? {};
   const full = group ? `${group}/${name}` : name;
-  const subject = productOf(`pkg:${ecosystem}/${full}@${version}`);
+  const subject = ecosystem === 'pypi' ? versionOf(full, version) : productOf(`pkg:${ecosystem}/${full}@${version}`);
   if (!subject) throw new Error(`${label}: its metadata.component does not name a published ${ecosystem} version (got '${full}@${version}')`);
   if (purl != null && !String(purl).startsWith(`pkg:${ecosystem}/`)) throw new Error(`${label} is about ${purl}, which is no ${ecosystem} package`);
   return { name: subject.name, version: subject.version, file };

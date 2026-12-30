@@ -270,15 +270,31 @@ For a cargo workspace, name the crates you published. One step covers them all:
       packages: acme-core acme-cli
 ```
 
-For npm, one step covers one package: point `working-directory` at it, and use
-one step per package in a monorepo.
+For npm and Python, one step covers one package: point `working-directory` at it,
+and use one step per package in a monorepo.
+
+A Python package needs a `uv.lock`, and its name and version in `[project]` of
+`pyproject.toml`:
+
+```yaml
+  - run: uv build && uv publish
+  - uses: CaptainEmpower/artify-action/attest@<commit-sha>
+    with:
+      ecosystem: pypi
+      tenant: acme
+```
+
+The SBOM is about every file that the version has when it is attached, so put
+this step after the last upload. If the build sets the version (`dynamic`), or
+you use another lockfile, pass your own SBOM. Signing and VEX documents are for
+npm and cargo only.
 
 | Input | Default | Notes |
 | --- | --- | --- |
-| `ecosystem` | required | `npm` or `cargo`. The store serves no other registry ecosystem yet, so any other fails the step |
+| `ecosystem` | required | `npm`, `cargo` or `pypi`. Any other fails the step |
 | `tenant` | required | The `<tenant>` of your registry URL, `/t/<tenant>` |
 | `token` | `ARTIFY_TOKEN` | Credential with `packages:write` or `attestations:write` |
-| `working-directory` | `.` | Directory of the published `package.json` or `Cargo.toml` |
+| `working-directory` | `.` | Directory of the published `package.json`, `Cargo.toml` or `pyproject.toml` |
 | `packages` | the crate in `working-directory`, or the only publishable one | cargo only: published crates, separated by spaces, commas or newlines |
 | `sbom` | `true` | `false` attaches no SBOM |
 | `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
@@ -311,8 +327,9 @@ commit gives the same SBOM, so running the step again adds nothing.
 | `package-lock.json`, `npm-shrinkwrap.json` | npm's own `npm sbom` | |
 | `pnpm-lock.yaml` | pnpm's own `pnpm sbom` | includes the workspace packages yours depends on |
 | `Cargo.lock` | `cargo-cyclonedx` | dependencies for every platform. Build dependencies are listed with scope `excluded`. Default features. Linux and macOS runners |
+| `uv.lock` | `uv export` | dependencies for every platform and Python version, without extras. The lockfile is read as it is, offline. A workspace package yours depends on is listed without a package URL. Linux and macOS runners |
 
-For yarn, bun, Windows runners with pnpm or cargo, or a package built in a
+For yarn, bun, Poetry, Windows runners with pnpm, cargo or uv, or a package built in a
 directory the lockfile does not know (`dist/`), pass `sbom-file`.
 
 **What the generator can see.** The generators are pinned to a version and a hash

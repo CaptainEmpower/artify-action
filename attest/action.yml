@@ -1,12 +1,12 @@
 name: 'Artify Attest'
 description: >
   Attach an SBOM, and optionally build provenance and OpenVEX documents, to an
-  npm package or crate you just published to Artify. Use it after the publish
+  npm package, crate or Python package you just published to Artify. Use it after the publish
   step, or with only VEX documents for versions already published.
 
 inputs:
   ecosystem:
-    description: 'npm | cargo. Any other fails the step: the attestation store does not serve it.'
+    description: 'npm | cargo | pypi. Any other fails the step.'
     required: true
   tenant:
     description: 'Your Artify tenant: the <tenant> of the registry URL, /t/<tenant>.'
@@ -19,7 +19,7 @@ inputs:
     required: false
     default: ''
   working-directory:
-    description: 'Directory of the published package (its package.json or Cargo.toml), relative to the workspace.'
+    description: 'Directory of the published package (its package.json, Cargo.toml or pyproject.toml), relative to the workspace.'
     required: false
     default: '.'
   packages:
@@ -59,7 +59,7 @@ inputs:
       Sign build provenance (SLSA v1) of the files this job built and published,
       through public Sigstore with its GitHub identity, and attach it: one .crate
       or .tgz file, or directory of them such as target/package, per line,
-      relative to the workspace. Works in a private repository without GitHub
+      relative to the workspace. npm and cargo only. Works in a private repository without GitHub
       Enterprise Cloud. PERMANENT AND PUBLIC, also for a private repository: see
       sign-vex for what Sigstore publishes. One signature covers every package of
       the step. The checkout must be at the run's own commit. Not with provenance-bundle. Needs `permissions: id-token: write`.
@@ -68,7 +68,7 @@ inputs:
     default: ''
   vex-files:
     description: >-
-      Attach these OpenVEX 0.2.0 documents: one file, or directory of
+      npm and cargo only. Attach these OpenVEX 0.2.0 documents: one file, or directory of
       *.openvex.json files, per line, relative to the workspace. Beside an SBOM
       or provenance, only the documents that name the version just published are
       attached, and only to it. Alone (sbom: false, no provenance), each
