@@ -689,8 +689,10 @@ const cases = {
     const root = write(sandbox(), { 'uv.lock': '', 'pyproject.toml': '[project]\nname = "a"\nversion = "1"\n' });
     const kept = 'pkg:pypi/k@1?repository_url=https://pypi.example/simple/';
     const purls = [
-      'pkg:pypi/r@1?download_url=https://user:SECRET%40h.example/r-1.whl%3Fsig%3DSECRET',
-      'pkg:pypi/g@1?vcs_url=git%2Bhttps://SECRET%40h.example/r.git%40abc123%23subdirectory%3Dx&repository_url=https://u:SECRET@h.example/simple',
+      // The first two are as uv 0.11.32 writes them.
+      'pkg:pypi/r@1?download_url=https://user:pw%2526x&SECRET%40h.example/r-1.whl%3FExpires%3D9&Signature%3DSECRET&Key-Pair-Id%3DSECRET',
+      `pkg:pypi/v@1?vcs_url=https://SECRET%40h.example/r.git%3Fsubdirectory%3Dx&rev%3Dmain%23${'3481c0a0'.repeat(5)}`,
+      'pkg:pypi/g@1?download_url=https://SECRET%40h.example/g.whl%23SECRET&repository_url=https://u:SECRET@h.example/simple',
       kept, 'pkg:pypi/p@1',
     ];
     const r = await planned(root, { ecosystem: 'pypi' }, { bom: bomOf({ name: 'a', version: '1' }, purls.map((purl, i) => ({ name: `n${i}`, version: '1', purl }))) });
@@ -698,7 +700,8 @@ const cases = {
     assert.doesNotMatch(JSON.stringify(r.document()), /SECRET/);
     assert.deepEqual(r.document().components.map((c) => decodeURIComponent(c.purl)), [
       'pkg:pypi/r@1?download_url=https://h.example/r-1.whl',
-      'pkg:pypi/g@1?vcs_url=git+https://h.example/r.git@abc123&repository_url=https://h.example/simple',
+      `pkg:pypi/v@1?vcs_url=https://h.example/r.git#${'3481c0a0'.repeat(5)}`,
+      'pkg:pypi/g@1?download_url=https://h.example/g.whl&repository_url=https://h.example/simple',
       kept, 'pkg:pypi/p@1',
     ]);
   },

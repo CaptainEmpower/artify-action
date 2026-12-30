@@ -78,12 +78,16 @@ function assertLock(dir, stop) {
 }
 
 // A lockfile can name a package by a URL with a password or a signed query, and
-// uv copies it into the purl. Drop both; what is left says where it came from.
-const publicUrl = (url) => url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1').replace(/[?#].*$/s, '');
+// uv copies it into the purl. Drop both, and keep the address and git's commit.
+function publicUrl(url) {
+  const commit = /#[0-9a-f]{40,64}$/.exec(url)?.[0] ?? '';
+  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1').replace(/[?#].*$/s, '') + commit;
+}
 function publicPurl(purl) {
   const [base, qualifiers] = purl.split(/\?(.*)/s);
   if (!qualifiers) return purl;
-  return `${base}?${qualifiers.split('&').map((q) => {
+  // uv writes a `&` inside a value as it is, and a `=` as `%3D`.
+  return `${base}?${qualifiers.split(/&(?=[a-z0-9._-]+=)/i).map((q) => {
     const [key, value = ''] = q.split(/=(.*)/s);
     const url = decodeURIComponent(value);
     const clean = publicUrl(url);
