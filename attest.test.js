@@ -2,7 +2,7 @@
 // it attaches. No network and no real waiting: the generators are small
 // scripts, cargo is a stub, and the store answers from a script. The real
 // generators and hashes run in test.yml's `attest smoke` job.
-// Run: node attest.test.js (test.sh runs it too).
+// Run: node attest.test.js (just test runs it too).
 'use strict';
 
 const assert = require('node:assert/strict');

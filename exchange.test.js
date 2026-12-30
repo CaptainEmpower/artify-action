@@ -1,5 +1,5 @@
 // Tests exchange.js against a scripted registry: no network, no real sleeping.
-// Run: node exchange.test.js (test.sh runs it too).
+// Run: node exchange.test.js (just test runs it too).
 'use strict';
 
 const assert = require('node:assert/strict');

@@ -1,8 +1,9 @@
 name: test
 
-# Runs test.sh (the exchange body request.sh builds, exchange.js and its retry,
-# and the client configuration configure.sh writes, for every ecosystem, layout
-# and token input), and the smoke jobs: both actions end to end against a stub.
+# Runs the tests (the exchange body request.mjs builds, exchange.js and its retry,
+# and the client configuration configure.mjs writes, for every ecosystem, layout
+# and token input), the root action on each platform, and the smoke jobs: both
+# actions end to end against a stub.
 
 on:
   push:
@@ -18,7 +19,7 @@ concurrency:
 
 jobs:
   test:
-    name: test.sh
+    name: tests
     # A pull request from a fork runs code nobody here has reviewed, so it never
     # gets the organization's runner (vars.CI_RUNNER_DEFAULT, which may be
     # self-hosted): it runs on a GitHub-hosted one. Pushes and pull requests from
@@ -29,12 +30,68 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # exchange.test.js runs under node; the runner images bake no toolchains.
+      # The runner images bake no toolchains.
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Run tests
-        run: bash test.sh
+        run: node --test artify-setup.test.mjs exchange.test.js attest.test.js
+
+  # The root action as a consumer runs it on each platform, and in a container
+  # that has no bash. The JWT it mints is written to the runner's own files and
+  # environment, and sent nowhere: the hosts do not exist.
+  platforms:
+    name: root action (${{ matrix.name }})
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-latest }
+          - { name: macOS, os: macos-latest }
+          - { name: Windows, os: windows-latest }
+          - { name: Alpine container without bash, os: ubuntu-latest, container: 'node:22-alpine' }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: ${{ !matrix.container }}
+        with:
+          node-version: '22'
+      - run: node --test artify-setup.test.mjs exchange.test.js
+      - uses: ./
+        with:
+          ecosystem: npm
+          registry-url: https://npm.example.invalid
+          scope: '@acme'
+      - uses: ./
+        with:
+          ecosystem: go
+          registry-url: https://go.example.invalid/acme
+      # A real client, which the hosted images have.
+      - uses: ./
+        if: ${{ !matrix.container }}
+        with:
+          ecosystem: nuget
+          registry-url: https://nuget.example.invalid/t/acme
+      - id: refused
+        continue-on-error: true
+        uses: ./
+        with:
+          ecosystem: packagist
+          registry-url: https://packagist.example.invalid
+      - name: The clients are configured with the token of the last step that ran
+        env:
+          REFUSED: ${{ steps.refused.outcome }}
+          NUGET: ${{ !matrix.container }}
+        run: node testdata/check-platform.mjs
 
   # The action end to end, as a consumer runs it: `uses: ./` mints a real OIDC
   # token and exchanges it against a stub that refuses once with a 429, so the

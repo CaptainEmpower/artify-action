@@ -97,25 +97,40 @@ runs:
   steps:
     # Validate the token inputs (token-mode, scopes, ttl-seconds, export) before
     # minting anything, and build the exchange body. Client inputs such as
-    # cargo-registry-name and scope are checked by configure.sh, after the mint,
+    # cargo-registry-name and scope are checked by configure.mjs, after the mint,
     # and only when export is true or token-only: with export=false they are
     # neither used nor checked.
+    #
+    # Every step here is JavaScript in actions/github-script, which brings its own
+    # Node, so the action needs no shell and no tool of the runner or container.
     - id: request
-      shell: bash
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         ECOSYSTEM: ${{ inputs.ecosystem }}
         TOKEN_MODE: ${{ inputs.token-mode }}
         SCOPES: ${{ inputs.scopes }}
         TTL_SECONDS: ${{ inputs.ttl-seconds }}
         EXPORT: ${{ inputs.export }}
-      # Also hand the exchange step this action's directory as this shell sees
-      # it: in a `container:` job a shell step's $GITHUB_ACTION_PATH is the path
-      # inside the container, where `${{ github.action_path }}` can name the
-      # host's, and actions/github-script runs inside the container.
-      run: |
-        out="$(bash "$GITHUB_ACTION_PATH/request.sh")"
-        printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
-        printf 'action_path=%s\n' "$GITHUB_ACTION_PATH" >> "$GITHUB_OUTPUT"
+        ACTION_PATH: ${{ github.action_path }}
+      with:
+        script: |
+          const fs = require('fs');
+          const path = require('path');
+          const { pathToFileURL } = require('url');
+          // This action's directory as Node sees it, which the later steps use
+          // too: in a `container:` job one of these can be the host's path.
+          const named = [process.env.GITHUB_ACTION_PATH, process.env.ACTION_PATH];
+          const directory = named.find((dir) => dir && fs.existsSync(path.join(dir, 'request.mjs')));
+          if (!directory) return core.setFailed(`artify-setup: cannot find its own files (looked in ${named.join(' and ')})`);
+          const { request } = await import(pathToFileURL(path.join(directory, 'request.mjs')));
+          try {
+            const { export: exported, body } = request(process.env);
+            core.setOutput('export', exported);
+            core.setOutput('body', body);
+            core.setOutput('action_path', directory);
+          } catch (error) {
+            core.setFailed(error.message);
+          }
 
     # Request an OIDC token bound to the Artify audience. It is an output only:
     # nothing reaches the environment until the export step below, so in
@@ -150,11 +165,11 @@ runs:
           await run({ core });
 
     - name: Configure registry client
-      # Gate on request.sh's normalized flag, never the raw input, so an explicit
+      # Gate on request.mjs's normalized flag, never the raw input, so an explicit
       # `export: ''` is the default in both places. Only `false` skips the step:
       # token-only still configures the ecosystem's credentials.
       if: steps.request.outputs.export != 'false'
-      shell: bash
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
       env:
         ECOSYSTEM: ${{ inputs.ecosystem }}
         REGISTRY_URL: ${{ inputs.registry-url }}
@@ -163,14 +178,20 @@ runs:
         CARGO_REGISTRY_NAME: ${{ inputs.cargo-registry-name }}
         EXPORT: ${{ steps.request.outputs.export }}
         ARTIFY_TOKEN: ${{ steps.exchange.outputs.token || steps.token.outputs.token }}
-      # configure.sh validates each client input before it writes any file or
-      # $GITHUB_ENV line, so a bad one fails the step before any token is exported
-      # to later steps. The token is in this step's own env either way.
-      run: |
-        bash "$GITHUB_ACTION_PATH/configure.sh"
-        # token-only configures the ecosystem's own credentials and not
-        # this generic one, so a job that asked for a narrowed cargo token does
-        # not also hand every later step an ARTIFY_TOKEN.
-        if [ "$EXPORT" = 'true' ]; then
-          echo "ARTIFY_TOKEN=$ARTIFY_TOKEN" >> "$GITHUB_ENV"
-        fi
+        ACTION_PATH: ${{ steps.request.outputs.action_path }}
+      # configure.mjs refuses a bad input before it exports anything, so the step
+      # fails with no token in a later step's environment. The token is in this
+      # step's own env either way.
+      with:
+        script: |
+          const { pathToFileURL } = require('url');
+          const { configure } = await import(pathToFileURL(require('path').join(process.env.ACTION_PATH, 'configure.mjs')));
+          try {
+            configure(process.env, { setEnv: core.exportVariable });
+          } catch (error) {
+            return core.setFailed(error.message);
+          }
+          // token-only configures the ecosystem's own credentials and not this
+          // generic one, so a job that asked for a narrowed cargo token does not
+          // also hand every later step an ARTIFY_TOKEN.
+          if (process.env.EXPORT === 'true') core.exportVariable('ARTIFY_TOKEN', process.env.ARTIFY_TOKEN);

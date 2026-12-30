@@ -41,7 +41,7 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | ansible   | `https://ansible.artify.monster/t/<tenant>` | `ANSIBLE_GALAXY_SERVER_LIST=artify` and that server's URL and token |
 | conan     | `https://conan.artify.monster`  | remote `artify`, placed first, and its `CONAN_LOGIN_USERNAME_ARTIFY`, `CONAN_PASSWORD_ARTIFY` |
 | conda     | `https://conda.artify.monster`  | `~/.netrc` (`0600`) and `ARTIFY_CONDA_CHANNEL`, for conda, mamba and micromamba |
-| go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`) and `GOPROXY=<registry-url>,https://proxy.golang.org,direct` |
+| go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`; `~/_netrc` on Windows) and `GOPROXY=<registry-url>,https://proxy.golang.org,direct` |
 | helm      | `https://helm.artify.monster`   | `helm repo add artify`                                      |
 | huggingface | `https://huggingface.artify.monster` | `HF_ENDPOINT`, `HF_TOKEN`; needs `token-mode: exchange` |
 | nuget     | `https://nuget.artify.monster/t/<tenant>` | source `artify` and its `NuGetPackageSourceCredentials_artify` |
@@ -52,8 +52,10 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | cocoapods | `https://cocoapods.artify.monster` | `ARTIFY_COCOAPODS_URL`                                   |
 | agent     | `https://agents.artify.monster/t/<tenant>` | `ARTIFY_AGENT_URL`                               |
 
-`conan`, `helm` and `nuget` (`dotnet`) run the client, so install it in an
-earlier step.
+`conan`, `docker`, `helm` and `nuget` (`dotnet`) run the client, so install it in
+an earlier step. Nothing else is needed on the runner: the action is JavaScript
+that runs in the runner's own Node, on Linux, macOS and Windows, and in
+containers without a shell such as bash.
 
 ```yaml
 permissions:
@@ -109,8 +111,6 @@ After the action has run with the ecosystem and `registry-url` of the table:
 
   # Go. Name your private modules in GONOSUMDB: go otherwise asks the public
   # checksum database for them, which gives it their names and fails.
-  # On Windows, go before 1.24 reads `_netrc` instead: set NETRC for the action
-  # and for go.
   - run: go mod download
     env:
       GONOSUMDB: example.com/acme/*
@@ -321,12 +321,12 @@ For a deployment that serves every ecosystem under one base URL instead
 `scopes` or `ttl-seconds` with `token-mode: direct` is an error: the OIDC JWT
 cannot be narrowed, so a request for less must not quietly get more.
 
-The configuration step lives in `configure.sh`. The token inputs (`token-mode`,
-`scopes`, `ttl-seconds`, `export`) are validated in `request.sh` before anything
+The configuration step lives in `configure.mjs`. The token inputs (`token-mode`,
+`scopes`, `ttl-seconds`, `export`) are validated in `request.mjs` before anything
 is minted; client inputs such as `cargo-registry-name` are checked by
-`configure.sh`, which runs when `export` is true or `token-only`. With
+`configure.mjs`, which runs when `export` is true or `token-only`. With
 `export: false` the action configures no client, so those inputs are neither
-used nor checked. `test.sh` checks what each one writes for every ecosystem, layout
+used nor checked. `artify-setup.test.mjs` checks what each one writes for every ecosystem, layout
 and token input (`just test`, and CI on every push and pull request).
 
 ## Attach an SBOM after publishing
@@ -785,15 +785,16 @@ registry side needs a matching release of this action.
 ## Development
 
 ```bash
-just test   # or: bash test.sh
+just test   # or: node --test artify-setup.test.mjs exchange.test.js attest.test.js
 ```
 
-`test.sh` needs bash, coreutils, grep, awk and node. It checks the exchange body
-`request.sh` builds and the files and environment `configure.sh` writes, for
-every ecosystem, layout and token input, and runs `exchange.test.js`, which drives
+The tests need only Node. `artify-setup.test.mjs` checks the exchange body
+`request.mjs` builds and the files and environment `configure.mjs` writes, for
+every ecosystem, layout and token input. `exchange.test.js` drives
 `exchange.js` (the exchange and its retry) against a scripted registry with no
-network and no real waiting. It also runs `attest.test.js`, which tests the attest
-action, VEX documents included, with stand-in generators and a scripted store. CI's `smoke` and
+network and no real waiting. `attest.test.js` tests the attest
+action, VEX documents included, with stand-in generators and a scripted store. CI's `platforms` job runs the root
+action on Linux, macOS, Windows and in a container without bash. Its `smoke` and
 `attest-smoke` jobs run the two actions themselves (`uses: ./`, `uses: ./attest`)
 against `testdata/smoke-server.js`, a local stub that refuses once with a `429`;
 `attest-smoke` uses the real, pinned generators. `sign-smoke` runs `sign-vex`

@@ -1,0 +1,473 @@
+// Tests request.mjs and configure.mjs: runs each with fixed inputs, the second
+// in a throwaway home directory, and checks the exchange body and the client
+// configuration. Run: node --test artify-setup.test.mjs (just test runs it all).
+//
+// What the registries other than npm, pypi, cargo, maven, docker and generic get
+// was also checked once against each real client (go, tofu, gem, bundle,
+// composer, conan, dotnet, conda, micromamba, helm, R, ansible-galaxy,
+// huggingface_hub) and a local copy of each registry; the cases below pin it.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { configure, ECOSYSTEMS } from './configure.mjs';
+import { request } from './request.mjs';
+
+const windows = process.platform === 'win32';
+const read = (name) => fs.readFileSync(new URL(name, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+
+/** Runs configure() in a home that starts with `files`. Clients on the PATH are never run. */
+function run(inputs, { files = {}, home = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-')), platform = 'linux' } = {}) {
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(home, name)), { recursive: true });
+    fs.writeFileSync(path.join(home, name), text, { mode: 0o644 });
+  }
+  const exported = {};
+  const logged = [];
+  const result = {
+    home,
+    exported,
+    logged,
+    file: (name) => fs.readFileSync(path.join(home, name), 'utf8'),
+    exists: (name) => fs.existsSync(path.join(home, name)),
+    isPrivate(name) {
+      // Windows has no such modes: the profile directory is what keeps others out.
+      if (!windows) assert.equal(fs.statSync(path.join(home, name)).mode & 0o777, 0o600, `mode of ${name}`);
+    },
+  };
+  try {
+    configure(
+      { HOME: home, PATH: '', ARTIFY_TOKEN: 'tok123', ...inputs },
+      { setEnv: (name, value) => { exported[name] = value; }, log: (line) => logged.push(line), platform }
+    );
+  } catch (error) {
+    result.error = error;
+  }
+  return result;
+}
+function ok(inputs, options) {
+  const result = run(inputs, options);
+  if (result.error) throw result.error;
+  return result;
+}
+/** A refused input fails before anything is exported to later steps. */
+function refused(inputs, message, options) {
+  const result = run(inputs, options);
+  assert.match(result.error?.message ?? 'no error', message);
+  assert.deepEqual(result.exported, {});
+  return result;
+}
+const on = (ecosystem, rest = {}) => ({ ECOSYSTEM: ecosystem, REGISTRY_URL: `https://${ecosystem}.artify.monster`, ...rest });
+
+/**
+ * Commands on a PATH of their own that record their arguments and standard input
+ * and fail where `fails` matches. They are scripts, which Windows cannot run
+ * without a shell, so the cases that use them run elsewhere.
+ */
+function stub(names, { fails = '^$', source = 'artify' } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-bin-'));
+  const log = path.join(directory, 'log');
+  for (const name of names) {
+    fs.writeFileSync(path.join(directory, name), `#!${process.execPath}
+const fs = require('fs');
+const args = process.argv.slice(2).join(' ');
+fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(name)} + ' ' + args + '\\n');
+if (args.includes('--password-stdin')) fs.appendFileSync(${JSON.stringify(log)}, 'stdin ' + fs.readFileSync(0, 'utf8') + '\\n');
+if (args === 'nuget list source') console.log('Registered Sources:\\n  1.  nuget.org [Enabled]\\n  2.  ${source} [Enabled]');
+if (new RegExp(${JSON.stringify(fails)}).test(args)) { console.error('stub failed: ' + args); process.exit(1); }
+`, { mode: 0o755 });
+  }
+  return { PATH: directory, calls: () => fs.readFileSync(log, 'utf8') };
+}
+const posix = { skip: windows && 'the stub clients are scripts' };
+
+// ---------------------------------------------------------------- npm, pypi, maven, generic, docker
+
+test('npm: a scoped registry', () => {
+  const r = ok(on('npm', { NPM_SCOPE: '@acme' }));
+  assert.equal(r.file('.npmrc'), '@acme:registry=https://npm.artify.monster/\n//npm.artify.monster/:_authToken=tok123\n');
+  r.isPrivate('.npmrc');
+  assert.deepEqual(r.exported, {});
+});
+test('npm: no scope, a trailing slash, an empty layout, and an .npmrc that exists', () => {
+  const r = ok({ ECOSYSTEM: 'npm', REGISTRY_URL: 'https://npm.artify.monster/', LAYOUT: '' }, { files: { '.npmrc': 'fund=false\n' } });
+  assert.equal(r.file('.npmrc'), 'fund=false\nregistry=https://npm.artify.monster/\n//npm.artify.monster/:_authToken=tok123\n');
+  r.isPrivate('.npmrc');
+});
+test('npm: path-prefix keeps the base path in the auth key', () => {
+  const r = ok({ ECOSYSTEM: 'npm', REGISTRY_URL: 'https://api.example/t/acme', LAYOUT: 'path-prefix', NPM_SCOPE: '@acme' });
+  assert.equal(r.file('.npmrc'), '@acme:registry=https://api.example/t/acme/npm/\n//api.example/t/acme/npm/:_authToken=tok123\n');
+});
+test('pypi, also with token-only', () => {
+  const expected = {
+    TWINE_USERNAME: '__token__',
+    TWINE_PASSWORD: 'tok123',
+    TWINE_REPOSITORY_URL: 'https://pypi.artify.monster/legacy/',
+  };
+  assert.deepEqual(ok(on('pypi')).exported, expected);
+  assert.deepEqual(ok(on('pypi', { EXPORT: 'token-only' })).exported, expected);
+  const prefixed = ok({ ECOSYSTEM: 'pypi', REGISTRY_URL: 'https://api.example/t/acme', LAYOUT: 'path-prefix' });
+  assert.equal(prefixed.exported.TWINE_REPOSITORY_URL, 'https://api.example/t/acme/pypi/legacy/');
+});
+test('maven, also with token-only', () => {
+  const expected = { ARTIFY_MAVEN_URL: 'https://maven.artify.monster/', ARTIFY_MAVEN_TOKEN: 'tok123' };
+  assert.deepEqual(ok(on('maven')).exported, expected);
+  assert.deepEqual(ok(on('maven', { EXPORT: 'token-only' })).exported, expected);
+});
+test('generic, agent and cocoapods export only the URL', () => {
+  assert.deepEqual(ok(on('generic', { REGISTRY_URL: 'https://generic.artify.monster/' })).exported, { ARTIFY_REGISTRY_URL: 'https://generic.artify.monster' });
+  assert.deepEqual(ok(on('agent', { REGISTRY_URL: 'https://agents.artify.monster/t/acme/' })).exported, { ARTIFY_AGENT_URL: 'https://agents.artify.monster/t/acme' });
+  assert.deepEqual(ok(on('cocoapods')).exported, { ARTIFY_COCOAPODS_URL: 'https://cocoapods.artify.monster' });
+});
+test('docker logs in with the token on standard input', posix, () => {
+  const { PATH, calls } = stub(['docker']);
+  assert.deepEqual(ok(on('docker', { PATH })).exported, {});
+  assert.equal(calls(), 'docker login docker.artify.monster -u oidc --password-stdin\nstdin tok123\n');
+});
+
+// ---------------------------------------------------------------- cargo
+
+const CARGO_PROVIDER = { CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: 'cargo:token' };
+test('cargo writes the index and the token to files, and only the provider to the environment', () => {
+  const r = ok(on('cargo'));
+  assert.equal(r.file('.cargo/config.toml'), '[registries.artify]\nindex = "sparse+https://cargo.artify.monster/"\n');
+  assert.equal(r.file('.cargo/credentials.toml'), '[registries.artify]\ntoken = "tok123"\n');
+  r.isPrivate('.cargo/credentials.toml');
+  assert.deepEqual(r.exported, CARGO_PROVIDER);
+  const prefixed = ok({ ECOSYSTEM: 'cargo', REGISTRY_URL: 'https://api.example/t/acme', LAYOUT: 'path-prefix' });
+  assert.match(prefixed.file('.cargo/config.toml'), /"sparse\+https:\/\/api\.example\/t\/acme\/cargo\/"/);
+});
+test('cargo: the registry name and CARGO_HOME', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-'));
+  const r = ok(on('cargo', { CARGO_REGISTRY_NAME: 'artify-default', CARGO_HOME: path.join(home, 'custom') }), { home });
+  assert.ok(!r.exists('.cargo'));
+  assert.match(r.file('custom/config.toml'), /^\[registries\.artify-default\]\n/);
+  assert.equal(r.file('custom/credentials.toml'), '[registries.artify-default]\ntoken = "tok123"\n');
+  r.isPrivate('custom/credentials.toml');
+});
+test('cargo: token-only writes the credential and the provider, and no config', () => {
+  const r = ok(on('cargo', { EXPORT: 'token-only', CARGO_REGISTRY_NAME: 'captain' }));
+  assert.ok(!r.exists('.cargo/config.toml'));
+  assert.equal(r.file('.cargo/credentials.toml'), '[registries.captain]\ntoken = "tok123"\n');
+  r.isPrivate('.cargo/credentials.toml');
+  assert.deepEqual(r.exported, CARGO_PROVIDER);
+});
+test('cargo: an update replaces our table and keeps the others', () => {
+  const before = `# [registries.captain]
+[registries.other]
+token = "other-tok"
+
+  [registries.captain]  # old token
+token = "stale-tok"
+
+[registries.captain-staging]
+token = "staging-tok"
+`;
+  const r = ok(on('cargo', { ARTIFY_TOKEN: 'fresh-tok', CARGO_REGISTRY_NAME: 'captain', EXPORT: 'token-only' }), { files: { '.cargo/credentials.toml': before } });
+  assert.equal(r.file('.cargo/credentials.toml'), `# [registries.captain]
+[registries.other]
+token = "other-tok"
+
+[registries.captain-staging]
+token = "staging-tok"
+[registries.captain]
+token = "fresh-tok"
+`);
+  r.isPrivate('.cargo/credentials.toml');
+});
+test('cargo: replaces quoted and spaced TOML headers', () => {
+  for (const header of ['[registries."captain"]', "[registries.'captain']", '[ registries . captain ]', '["registries"."captain"]']) {
+    const r = ok(on('cargo', { CARGO_REGISTRY_NAME: 'captain', EXPORT: 'token-only' }), { files: { '.cargo/credentials.toml': `${header}\ntoken = "stale-tok"\n` } });
+    assert.equal(r.file('.cargo/credentials.toml'), '[registries.captain]\ntoken = "tok123"\n', header);
+  }
+});
+test('cargo: updates the legacy credentials file when there is one', () => {
+  const r = ok(on('cargo'), { files: { '.cargo/credentials': '[registries.other]\ntoken = "o"\n[registries.artify]\ntoken = "stale"\n' } });
+  assert.ok(!r.exists('.cargo/credentials.toml'));
+  assert.equal(r.file('.cargo/credentials'), '[registries.other]\ntoken = "o"\n[registries.artify]\ntoken = "tok123"\n');
+  r.isPrivate('.cargo/credentials');
+});
+test('cargo: escapes TOML metacharacters in the token', () => {
+  const r = ok(on('cargo', { ARTIFY_TOKEN: 'tok"with\\chars' }));
+  assert.equal(r.file('.cargo/credentials.toml'), '[registries.artify]\ntoken = "tok\\"with\\\\chars"\n');
+});
+test('cargo: a malformed registry name writes nothing, with token-only too', () => {
+  for (const EXPORT of ['true', 'token-only']) {
+    assert.ok(!refused(on('cargo', { CARGO_REGISTRY_NAME: 'Artify]', EXPORT }), /cargo-registry-name must match/).exists('.cargo'));
+  }
+});
+
+// ---------------------------------------------------------------- ansible, go, conda and netrc
+
+test('ansible', () => {
+  assert.deepEqual(ok(on('ansible', { REGISTRY_URL: 'https://ansible.artify.monster/t/acme' })).exported, {
+    ANSIBLE_GALAXY_SERVER_LIST: 'artify',
+    ANSIBLE_GALAXY_SERVER_ARTIFY_URL: 'https://ansible.artify.monster/t/acme/',
+    ANSIBLE_GALAXY_SERVER_ARTIFY_TOKEN: 'tok123',
+  });
+});
+test('ansible and go need the tenant in the URL', () => {
+  for (const ecosystem of ['ansible', 'go']) {
+    for (const slash of ['', '/']) {
+      const r = refused({ ECOSYSTEM: ecosystem, REGISTRY_URL: `https://${ecosystem}.artify.monster${slash}` }, new RegExp(`needs the tenant for ${ecosystem}`));
+      assert.ok(!r.exists('.netrc'));
+    }
+  }
+});
+const GO = { ECOSYSTEM: 'go', REGISTRY_URL: 'https://go.artify.monster/acme/' };
+test('go puts Artify before the public proxy, and the token in ~/.netrc', () => {
+  const r = ok(GO);
+  assert.deepEqual(r.exported, { GOPROXY: 'https://go.artify.monster/acme,https://proxy.golang.org,direct' });
+  assert.equal(r.file('.netrc'), 'machine go.artify.monster login token password tok123\n');
+  r.isPrivate('.netrc');
+});
+test('go: token-only writes the credential and no proxy', () => {
+  const r = ok({ ...GO, EXPORT: 'token-only' });
+  assert.deepEqual(r.exported, {});
+  assert.equal(r.file('.netrc'), 'machine go.artify.monster login token password tok123\n');
+});
+test('go with a port writes both names go may look for, once', () => {
+  const inputs = { ECOSYSTEM: 'go', REGISTRY_URL: 'https://go.example:8443/acme' };
+  const { home } = ok(inputs);
+  assert.equal(ok(inputs, { home }).file('.netrc'), 'machine go.example:8443 login token password tok123\nmachine go.example login token password tok123\n');
+});
+test('go on Windows reads _netrc, and conda reads .netrc there too', () => {
+  const go = ok(GO, { platform: 'win32' });
+  assert.ok(go.exists('_netrc') && !go.exists('.netrc'));
+  const conda = ok(on('conda'), { platform: 'win32' });
+  assert.ok(conda.exists('.netrc') && !conda.exists('_netrc'));
+});
+test('conda, and a second ecosystem in the same file', () => {
+  const r = ok(on('conda', { REGISTRY_URL: 'https://conda.artify.monster/' }));
+  assert.deepEqual(r.exported, { ARTIFY_CONDA_CHANNEL: 'https://conda.artify.monster' });
+  r.isPrivate('.netrc');
+  assert.equal(ok(GO, { home: r.home }).file('.netrc'),
+    'machine go.artify.monster login token password tok123\nmachine conda.artify.monster login token password tok123\n');
+});
+// go uses the first entry for a host and conda the last, so none may stay.
+test('netrc: replaces every entry for the host, in any form, and keeps the rest', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-'));
+  const before = `# machine conda.artify.monster
+machine a.example login machine password conda.artify.monster
+machine conda.artify.monster
+  login token
+  password old
+
+machine b.example login b password b machine
+  conda.artify.monster login x password y macdef init
+machine conda.artify.monster
+
+machine conda.artify.monster.example login token password y
+machine conda.artify.monster login token password old
+default login d password d
+`;
+  const r = ok(on('conda', { REGISTRY_URL: 'https://conda.artify.monster:8443', NETRC: path.join(home, 'mine') }), { home, files: { mine: before } });
+  assert.ok(!r.exists('.netrc'));
+  assert.equal(r.file('mine'), `machine conda.artify.monster login token password tok123
+# machine conda.artify.monster
+machine a.example login machine password conda.artify.monster
+
+machine b.example login b password b
+ macdef init
+machine conda.artify.monster
+
+machine conda.artify.monster.example login token password y
+default login d password d
+`);
+  r.isPrivate('mine');
+});
+test('netrc: is written through a symbolic link', { skip: windows && 'a link needs a privilege there' }, () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-'));
+  fs.symlinkSync('real', path.join(home, '.netrc'));
+  const first = ok(on('conda'), { home }); // a link to a file that is not there yet
+  first.isPrivate('real');
+  fs.writeFileSync(path.join(home, 'real'), 'machine a.example login a password a\n');
+  fs.chmodSync(path.join(home, 'real'), 0o644);
+  const r = ok(on('conda'), { home });
+  assert.ok(fs.lstatSync(path.join(home, '.netrc')).isSymbolicLink());
+  assert.equal(r.file('real'), 'machine conda.artify.monster login token password tok123\nmachine a.example login a password a\n');
+  r.isPrivate('real');
+  assert.deepEqual(fs.readdirSync(home).sort(), ['.netrc', 'real']);
+});
+
+// ---------------------------------------------------------------- the registries that are all environment
+
+test('huggingface and rhub', () => {
+  assert.deepEqual(ok(on('huggingface', { REGISTRY_URL: 'https://huggingface.artify.monster/' })).exported, { HF_ENDPOINT: 'https://huggingface.artify.monster', HF_TOKEN: 'tok123' });
+  assert.deepEqual(ok(on('rhub', { REGISTRY_URL: 'https://rhub.artify.monster/' })).exported, { ARTIFY_RHUB_URL: 'https://rhub.artify.monster', ARTIFY_RHUB_TOKEN: 'tok123' });
+});
+// Never GEM_HOST_API_KEY: gem sends that to any host a gemspec names.
+test('rubygems binds the key to the host, and names the Bundler variable after it', () => {
+  const r = ok({ ECOSYSTEM: 'rubygems', REGISTRY_URL: 'https://ruby-gems.artify.monster:8443/' });
+  assert.deepEqual(r.exported, {
+    RUBYGEMS_HOST: 'https://ruby-gems.artify.monster:8443',
+    BUNDLE_RUBY___GEMS__ARTIFY__MONSTER: 'token:tok123',
+  });
+  assert.equal(r.file('.gem/credentials'), '---\nhttps://ruby-gems.artify.monster:8443: tok123\n');
+  r.isPrivate('.gem/credentials');
+  assert.ok(!r.logged.some((line) => line.startsWith('::warning::')));
+});
+test('rubygems keeps the other keys, and warns of a key that would win', () => {
+  const before = '---\n:rubygems_api_key: x\n"https://rubygems.artify.monster": old\nhttps://rubygems.artify.monster.example: y\n';
+  const r = ok(on('rubygems', { GEM_HOST_API_KEY: 'other' }), { files: { '.gem/credentials': before } });
+  assert.equal(r.file('.gem/credentials'), '---\n:rubygems_api_key: x\nhttps://rubygems.artify.monster.example: y\nhttps://rubygems.artify.monster: tok123\n');
+  assert.match(r.logged[0], /^::warning::GEM_HOST_API_KEY is set/);
+});
+test('terraform names the variable after the host, and refuses what it cannot address', () => {
+  assert.deepEqual(ok({ ECOSYSTEM: 'terraform', REGISTRY_URL: 'https://tf-modules.artify.monster/' }).exported, { TF_TOKEN_tf__modules_artify_monster: 'tok123' });
+  refused({ ECOSYSTEM: 'terraform', REGISTRY_URL: 'https://terraform.example:8443' }, /with a port/);
+  refused({ ECOSYSTEM: 'terraform', REGISTRY_URL: 'https://api.example/t/acme' }, /a host of its own/);
+  refused({ ECOSYSTEM: 'terraform', REGISTRY_URL: 'https://api.example', LAYOUT: 'path-prefix' }, /a host of its own/);
+});
+test('packagist adds to COMPOSER_AUTH, and drops a bearer token for the same host', () => {
+  const auth = (COMPOSER_AUTH) => JSON.parse(ok(on('packagist', { COMPOSER_AUTH })).exported.COMPOSER_AUTH);
+  const ours = { 'packagist.artify.monster': { username: 'token', password: 'tok123' } };
+  assert.deepEqual(auth(''), { 'http-basic': ours });
+  const other = { 'other.example': { username: 'u', password: 'p' } };
+  assert.deepEqual(auth(JSON.stringify({ 'github-oauth': { 'github.com': 'gh' }, 'http-basic': other })), { 'github-oauth': { 'github.com': 'gh' }, 'http-basic': { ...other, ...ours } });
+  assert.deepEqual(auth('{"bearer":{"packagist.artify.monster":"old","other.example":"b"}}'), { bearer: { 'other.example': 'b' }, 'http-basic': ours });
+  for (const COMPOSER_AUTH of ['{broken', '"text"', '[]', 'null']) refused(on('packagist', { COMPOSER_AUTH }), /not a JSON object/);
+});
+
+// ---------------------------------------------------------------- the registries whose client is run
+
+const NUGET = { ECOSYSTEM: 'nuget', REGISTRY_URL: 'https://nuget.artify.monster/t/acme' };
+const NUGET_INDEX = 'https://nuget.artify.monster/t/acme/v3/index.json';
+const NUGET_ENV = { NuGetPackageSourceCredentials_artify: 'Username=token;Password=tok123;ValidAuthenticationTypes=Basic' };
+const CONAN_ENV = { CONAN_LOGIN_USERNAME_ARTIFY: 'token', CONAN_PASSWORD_ARTIFY: 'tok123' };
+test('conan adds the remote first and logs in to it alone', posix, () => {
+  const { PATH, calls } = stub(['conan']);
+  assert.deepEqual(ok(on('conan', { PATH, REGISTRY_URL: 'https://conan.artify.monster/' })).exported, CONAN_ENV);
+  assert.equal(calls(), 'conan remote add artify https://conan.artify.monster --index 0 --force\n');
+});
+test('helm gets the token on standard input', posix, () => {
+  const { PATH, calls } = stub(['helm']);
+  assert.deepEqual(ok(on('helm', { PATH })).exported, {});
+  assert.equal(calls(), 'helm repo add artify https://helm.artify.monster --username token --password-stdin --force-update\nstdin tok123\n');
+});
+test('nuget keeps the token off the command line', posix, () => {
+  const { PATH, calls } = stub(['dotnet']);
+  assert.deepEqual(ok({ ...NUGET, PATH }).exported, NUGET_ENV);
+  assert.equal(calls(), `dotnet nuget add source ${NUGET_INDEX} --name artify\ndotnet nuget list source\n`);
+});
+test('nuget updates a source added by an earlier step or by the repository', posix, () => {
+  const { PATH, calls } = stub(['dotnet'], { fails: '^nuget add ' });
+  assert.deepEqual(ok({ ...NUGET, PATH }).exported, NUGET_ENV);
+  assert.match(calls(), new RegExp(`\ndotnet nuget update source artify --source ${NUGET_INDEX}\n`));
+});
+// The variable's name has the case of `artify`: NuGet would send an empty
+// credential for a source named Artify.
+test('nuget refuses a source named in other letter case, and shows why add failed', posix, () => {
+  refused({ ...NUGET, PATH: stub(['dotnet'], { source: 'Artify' }).PATH }, /in other letter case/);
+  refused({ ...NUGET, PATH: stub(['dotnet'], { fails: '(add|update)' }).PATH }, /stub failed: nuget add source/);
+});
+test('a client that fails exports no token', posix, () => {
+  const { PATH } = stub(['conan', 'docker', 'dotnet', 'helm'], { fails: '' });
+  for (const ecosystem of ['conan', 'docker', 'helm', 'nuget']) refused(on(ecosystem, { PATH }), /failed/);
+});
+test('a missing client is named', () => {
+  const PATH = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-'));
+  for (const [ecosystem, command] of Object.entries({ conan: 'conan', docker: 'docker', helm: 'helm', nuget: 'dotnet' })) {
+    refused(on(ecosystem, { PATH }), new RegExp(`needs \`${command}\` on the PATH`));
+  }
+});
+test('conan and nuget need no client with token-only', () => {
+  assert.deepEqual(ok(on('conan', { EXPORT: 'token-only' })).exported, CONAN_ENV);
+  assert.deepEqual(ok({ ...NUGET, EXPORT: 'token-only' }).exported, NUGET_ENV);
+});
+
+// ---------------------------------------------------------------- every ecosystem
+
+test('token-only changes nothing where no client config is written', () => {
+  for (const ecosystem of ['ansible', 'conda', 'huggingface', 'packagist', 'rhub', 'rubygems', 'terraform']) {
+    const inputs = on(ecosystem);
+    if (ecosystem === 'ansible') inputs.REGISTRY_URL += '/t/acme';
+    const state = (r) => [r.exported, ...['.netrc', '.gem/credentials'].map((name) => r.exists(name) && r.file(name))];
+    const full = state(ok(inputs));
+    assert.match(JSON.stringify(full), /tok123/, ecosystem);
+    assert.deepEqual(state(ok({ ...inputs, EXPORT: 'token-only' })), full, ecosystem);
+  }
+});
+// Where the credential lives inside the client config file, a CLI login, or
+// ARTIFY_TOKEN itself, token-only is refused rather than quietly doing nothing.
+test('token-only is refused where the credential cannot go without client config', () => {
+  for (const ecosystem of ['agent', 'cocoapods', 'docker', 'generic', 'helm', 'npm']) {
+    const r = refused(on(ecosystem, { EXPORT: 'token-only' }), new RegExp(`not available for ${ecosystem}`));
+    assert.deepEqual(fs.readdirSync(r.home), []);
+  }
+});
+test('path-prefix appends the ecosystem', () => {
+  const at = (ecosystem, REGISTRY_URL) => ok({ ECOSYSTEM: ecosystem, REGISTRY_URL, LAYOUT: 'path-prefix' }).exported;
+  assert.equal(at('huggingface', 'https://api.example/t/acme').HF_ENDPOINT, 'https://api.example/t/acme/huggingface');
+  assert.match(at('go', 'https://api.example').GOPROXY, /^https:\/\/api\.example\/go,/);
+});
+test('refuses an input it does not know, for every ecosystem', () => {
+  refused(on('gradle'), /unknown ecosystem/);
+  refused(on('constructor'), /unknown ecosystem/);
+  refused(on('npm', { REGISTRY_URL: 'npm.artify.monster' }), /must start with https:\/\//);
+  refused(on('npm', { NPM_SCOPE: 'acme' }), /scope must look like/);
+  refused(on('huggingface', { REGISTRY_URL: 'https://huggingface.artify.monster\nPATH=/evil' }), /contains white space/);
+  refused(on('conda', { ARTIFY_TOKEN: 'a\nmachine evil' }), /line break/);
+  for (const name of ['ECOSYSTEM', 'REGISTRY_URL', 'ARTIFY_TOKEN']) refused(on('npm', { [name]: '' }), new RegExp(`${name} is required`));
+  for (const ecosystem of ECOSYSTEMS) {
+    assert.deepEqual(fs.readdirSync(refused(on(ecosystem, { LAYOUT: 'flat' }), /unknown layout/).home), []);
+    // `false` means the action skips the step entirely, so configure() never sees it.
+    for (const EXPORT of ['false', 'yes']) refused(on(ecosystem, { EXPORT }), /export must be/);
+  }
+});
+// One list in three places: what configure.mjs takes, and what action.yml and
+// README.md document.
+test('every ecosystem is documented', () => {
+  assert.equal(ECOSYSTEMS.length, 19);
+  const input = read('action.yml').match(/\n {2}ecosystem:\n([\s\S]*?)\n {2}[a-z]/)[1];
+  for (const ecosystem of ECOSYSTEMS) {
+    assert.match(input, new RegExp(`\\b${ecosystem}\\b`), `${ecosystem} in action.yml`);
+    const rows = read('README.md').match(new RegExp(`^\\| \`?${ecosystem}\`? +\\|`, 'gm')) ?? [];
+    assert.ok(rows.length >= 2, `${ecosystem} is not in both README tables`);
+  }
+});
+
+// ---------------------------------------------------------------- request.mjs
+
+test('request: direct mode sends no body, and an empty export is the default', () => {
+  assert.deepEqual(request({}), { export: 'true', body: '' });
+  assert.deepEqual(request({ EXPORT: '', TOKEN_MODE: '' }), { export: 'true', body: '' });
+  assert.deepEqual(request({ EXPORT: 'token-only' }), { export: 'token-only', body: '' });
+});
+test('request: the exchange body', () => {
+  const exchange = (inputs) => request({ TOKEN_MODE: 'exchange', ...inputs });
+  assert.deepEqual(exchange({}), { export: 'true', body: '{}' });
+  assert.deepEqual(exchange({ EXPORT: 'false', SCOPES: 'packages:read' }), { export: 'false', body: '{"scopes":["packages:read"]}' });
+  assert.equal(exchange({ SCOPES: ' packages:read, packages:write ', TTL_SECONDS: '600' }).body, '{"scopes":["packages:read","packages:write"],"ttl_seconds":600}');
+  assert.equal(exchange({ SCOPES: 'packages:read\npackages:write,, *:read' }).body, '{"scopes":["packages:read","packages:write","*:read"]}');
+});
+test('request: refuses what it cannot ask for', () => {
+  const rejects = (inputs, message) => assert.throws(() => request(inputs), message);
+  rejects({ SCOPES: 'packages:read' }, /scopes needs token-mode: exchange/);
+  rejects({ TTL_SECONDS: '60' }, /ttl-seconds needs token-mode: exchange/);
+  rejects({ TOKEN_MODE: 'jwt' }, /unknown token-mode/);
+  for (const EXPORT of ['yes', 'token_only', 'tokenonly', 'TOKEN-ONLY', 'token-only ', 'only']) rejects({ EXPORT }, /export must be/);
+  const exchange = (inputs, message) => rejects({ TOKEN_MODE: 'exchange', ...inputs }, message);
+  exchange({ SCOPES: 'packages:read"]' }, /has a character outside/);
+  for (const SCOPES of ['packages', 'packages:', ':read', '::', 'a:b:c']) exchange({ SCOPES }, /must look like resource:action/);
+  for (const SCOPES of [' ', ',', ' , \n']) exchange({ SCOPES }, /scopes names no scope/);
+  for (const TTL_SECONDS of ['1h', '0', '0600', '-1', '1.5']) exchange({ TTL_SECONDS }, /no leading zero/);
+});
+test('request: refuses a token the registry does not take, before it is minted', () => {
+  assert.throws(() => request({ ECOSYSTEM: 'huggingface' }), /huggingface needs token-mode: exchange/);
+  request({ ECOSYSTEM: 'huggingface', TOKEN_MODE: 'exchange' });
+  request({ ECOSYSTEM: 'npm' });
+  for (const TOKEN_MODE of ['direct', 'exchange']) {
+    assert.throws(() => request({ ECOSYSTEM: 'packagist', TOKEN_MODE, EXPORT: 'false' }), /use an Artify API key/);
+  }
+  const [before] = read('action.yml').split(/\n {4}- id: token\n/);
+  assert.match(before, /\n {8}ECOSYSTEM: \$\{\{ inputs\.ecosystem \}\}\n/);
+});
+
+// The registry verifies CI tokens against this one audience (GITHUB_OIDC_AUDIENCE
+// in artify's registry-core, which pins the same literal in its own test). The
+// repositories cannot read each other in CI, so a change here needs both.
+test('the action requests the audience the registry accepts', () => {
+  assert.match(read('action.yml').match(/\n {2}audience:\n[\s\S]*?\n {4}default: .*/)[0], /default: 'https:\/\/artify\.monster'$/);
+});
