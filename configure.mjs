@@ -159,6 +159,7 @@ function cargoFileWithout(text, name) {
  *   CARGO_REGISTRY_NAME  cargo registry name (default artify): the
  *                        [registries.<name>] table in config.toml and
  *                        credentials.toml
+ *   GO_PRIVATE           optional patterns of private Go modules, for GONOSUMDB
  *   ARTIFY_TOKEN         the credential to configure
  *   EXPORT               true (default) | token-only. With token-only this writes
  *                        no client config file and runs no CLI login: it only
@@ -239,6 +240,44 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
   log(tokenOnly
     ? `::notice::Configured ${ecosystem} credentials for ${base} (${layout} layout) using GitHub OIDC; wrote no client config`
     : `::notice::Configured ${ecosystem} client for ${base} (${layout} layout) using GitHub OIDC`);
+}
+
+/**
+ * Whether go's pattern covers the modules of a go-private pattern: all of them, or
+ * with `/*` more at its end all that are deeper. This is
+ * go's MatchPrefixPatterns, but the name it is given has wildcards too: only a `*`
+ * covers a `*`, and a class covers no wildcard.
+ */
+function covers(pattern, module) {
+  const elements = module.split('/');
+  const matches = (glob, element) => {
+    const source = glob.replace(/\[[^\]]+\]|[^\w]/g, (part) => {
+      if (part === '*') return '.*';
+      if (part === '?') return '[^*]';
+      if (part.length === 1) return `\\${part}`;
+      // go matches nothing with a class like [a-] or [^], which RegExp takes.
+      return /^\[\^?([\w.~](-[\w.~])?)+\]$/.test(part) ? `(?![*?])${part}` : '[]';
+    });
+    try {
+      return new RegExp(`^${source}$`).test(element);
+    } catch {
+      return false; // [b-a]
+    }
+  };
+  // Below the module's own path, `*` is every module there.
+  return pattern.replace(/\/$/, '').split('/').every((glob, n) => (n < elements.length ? matches(glob, elements[n]) : glob === '*'));
+}
+
+/**
+ * What go uses for these two now. Setting GONOSUMDB replaces its default, which is
+ * GOPRIVATE, and what `go env -w` stored, so only go knows all of it. Before go is
+ * installed there is only the environment.
+ */
+function goSettings(env) {
+  // `local`: a go.mod here that asks for a newer go would have this one download it.
+  const go = spawnSync('go', ['env', '-json', 'GONOSUMDB', 'GONOPROXY'], { env: { ...env, GOTOOLCHAIN: 'local' }, encoding: 'utf8' });
+  if (!go.error && go.status === 0) return JSON.parse(go.stdout);
+  return { GONOSUMDB: env.GONOSUMDB || env.GOPRIVATE, GONOPROXY: env.GONOPROXY || env.GOPRIVATE };
 }
 
 /**
@@ -361,10 +400,33 @@ const CLIENTS = {
   // go takes the credential for a proxy from ~/.netrc.
   go(context) {
     context.requireTenantPath('https://go.artify.monster/acme');
+    const { env } = context;
+    const patterns = (text) => (text || '').split(/[\s,]+/).filter(Boolean);
+    // go ignores one slash at the end.
+    const named = patterns(env.GO_PRIVATE).map((pattern) => pattern.replace(/\/$/, ''));
+    // go takes a pattern it cannot read, a URL or its own `/...` for one that
+    // matches nothing, and then gives the names away. So this refuses what cannot
+    // match a module path, but for a few names that no module can have (con, a~1),
+    // and the classes ([ab]) that go also knows.
+    const canMatch = (pattern) => {
+      const elements = pattern.split('/');
+      return elements.every((element) => /^[\w.*?~-]+$/.test(element) && !/^\.|\.$/.test(element))
+        && /^[a-z\d.*?][a-z\d.*?-]*$/.test(elements[0]) && /[.*?]/.test(elements[0]);
+    };
+    const wrong = named.find((pattern) => !canMatch(pattern));
+    if (wrong !== undefined) fail(`go-private must be module paths like github.com/acme/* (got '${wrong}')`);
     writeNetrc(context);
     // Go's own default list behind it: go asks the next one only after a 404 or
     // 410, so a refused token stops there.
     if (!context.tokenOnly) context.setEnv('GOPROXY', `${context.url},https://proxy.golang.org,direct`);
+    if (!named.length) return;
+    const now = goSettings(env);
+    // Asked for by name, so with token-only too.
+    context.setEnv('GONOSUMDB', [...new Set([...patterns(now.GONOSUMDB), ...named])].join(','));
+    // go skips the proxy, and so Artify, for what these patterns cover. go splits
+    // them at commas alone.
+    const skipped = named.filter((module) => (now.GONOPROXY || '').split(',').some((pattern) => covers(pattern, module)));
+    if (skipped.length) context.log(`::warning::GOPRIVATE or GONOPROXY covers modules of ${skipped.join(', ')}, so go does not ask Artify for what it covers`);
   },
 
   helm({ noTokenOnly, run, url, token }) {

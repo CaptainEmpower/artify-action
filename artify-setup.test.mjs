@@ -65,7 +65,7 @@ const on = (ecosystem, rest = {}) => ({ ECOSYSTEM: ecosystem, REGISTRY_URL: `htt
  * and fail where `fails` matches. They are scripts, which Windows cannot run
  * without a shell, so the cases that use them run elsewhere.
  */
-function stub(names, { fails = '^$', source = 'artify' } = {}) {
+function stub(names, { fails = '^$', source = 'artify', goEnv = {} } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'artify-bin-'));
   const log = path.join(directory, 'log');
   for (const name of names) {
@@ -75,7 +75,9 @@ const args = process.argv.slice(2).join(' ');
 fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(name)} + ' ' + args + '\\n');
 if (args.includes('--password-stdin')) fs.appendFileSync(${JSON.stringify(log)}, 'stdin ' + fs.readFileSync(0, 'utf8') + '\\n');
 if (args === 'nuget list source') console.log('Registered Sources:\\n  1.  nuget.org [Enabled]\\n  2.  ${source} [Enabled]');
+if (${JSON.stringify(name)} === 'go') fs.appendFileSync(${JSON.stringify(log)}, 'toolchain ' + process.env.GOTOOLCHAIN + '\\n');
 if (new RegExp(${JSON.stringify(fails)}).test(args)) { console.error('stub failed: ' + args); process.exit(1); }
+if (args.startsWith('env -json')) console.log(${JSON.stringify(JSON.stringify(goEnv))});
 `, { mode: 0o755 });
   }
   return { PATH: directory, calls: () => fs.readFileSync(log, 'utf8') };
@@ -260,6 +262,65 @@ test('go: token-only writes the credential and no proxy', () => {
   const r = ok({ ...GO, EXPORT: 'token-only' });
   assert.deepEqual(r.exported, {});
   assert.equal(r.file('.netrc'), 'machine go.artify.monster login token password tok123\n');
+});
+test('go: go-private keeps modules from the public checksum database, with token-only too', () => {
+  const GO_PRIVATE = ' github.com/acme/*, example.com/~x\n';
+  assert.equal(ok({ ...GO, GO_PRIVATE }).exported.GONOSUMDB, 'github.com/acme/*,example.com/~x');
+  assert.deepEqual(ok({ ...GO, GO_PRIVATE, EXPORT: 'token-only' }).exported, { GONOSUMDB: 'github.com/acme/*,example.com/~x' });
+  // What the job has already set stays, once.
+  const set = { GONOSUMDB: 'corp.example,github.com/acme/*' };
+  assert.equal(ok({ ...GO, ...set, GO_PRIVATE }).exported.GONOSUMDB, 'corp.example,github.com/acme/*,example.com/~x');
+});
+test('go: go-private takes any pattern that can match a module', () => {
+  for (const GO_PRIVATE of ['github.com/acme', '*.corp.example', 'github.com/Acme/ap?', 'example.com/a_b/v2']) {
+    assert.equal(ok({ ...GO, GO_PRIVATE }).exported.GONOSUMDB, GO_PRIVATE);
+  }
+  assert.equal(ok({ ...GO, GO_PRIVATE: 'github.com/acme/' }).exported.GONOSUMDB, 'github.com/acme');
+});
+test('go: go-private refuses what cannot match a module, and writes nothing', () => {
+  const urls = ['https://github.com/acme', '/acme', 'github.com//acme', '/', 'github.com/[acme', 'a"b'];
+  const paths = ['github.com/acme/...', './acme', '../acme', 'GitHub.com/acme/*', 'acme/*', 'github.com/acme./x', '-github.com/acme'];
+  for (const wrong of [...urls, ...paths]) {
+    for (const GO_PRIVATE of [wrong, `github.com/acme/*, ${wrong}`]) {
+      assert.ok(!refused({ ...GO, GO_PRIVATE }, /go-private must be module paths/).exists('.netrc'));
+    }
+  }
+});
+test('go: go-private adds to what go already keeps private', () => {
+  const GO_PRIVATE = 'github.com/acme/*';
+  const exported = (set) => ok({ ...GO, GO_PRIVATE, ...set }).exported.GONOSUMDB;
+  // GOPRIVATE is the default of GONOSUMDB, and only the default.
+  assert.equal(exported({ GOPRIVATE: 'corp.example' }), 'corp.example,github.com/acme/*');
+  assert.equal(exported({ GOPRIVATE: 'corp.example', GONOSUMDB: 'other.example' }), 'other.example,github.com/acme/*');
+});
+test('go: an installed go says what it already keeps private, as `go env -w` may have set it', posix, () => {
+  const GO_PRIVATE = 'github.com/acme/*';
+  const { PATH, calls } = stub(['go'], { goEnv: { GONOSUMDB: 'stored.example', GONOPROXY: 'github.com/acme' } });
+  const r = ok({ ...GO, GO_PRIVATE, PATH, GOTOOLCHAIN: 'auto' });
+  assert.equal(r.exported.GONOSUMDB, 'stored.example,github.com/acme/*');
+  assert.match(r.logged.join('\n'), /::warning::/);
+  assert.equal(calls(), 'go env -json GONOSUMDB GONOPROXY\ntoolchain local\n');
+  // A go that fails leaves the environment.
+  const broken = stub(['go'], { fails: '^env' });
+  assert.equal(ok({ ...GO, GO_PRIVATE, PATH: broken.PATH, GOPRIVATE: 'corp.example' }).exported.GONOSUMDB, 'corp.example,github.com/acme/*');
+  // Without the input go is not asked.
+  const unused = stub(['go'], { fails: '' });
+  ok({ ...GO, PATH: unused.PATH });
+  assert.throws(unused.calls, /ENOENT/);
+});
+test('go: warns when go skips Artify for a private module', () => {
+  const logged = (set) => ok({ ...GO, GO_PRIVATE: 'github.com/acme/*', ...set }).logged.join('\n');
+  for (const pattern of ['github.com/acme/*', 'github.com/acme', 'github.com/', '*.com', 'other.example,github.com/ac?e', 'github.com/[ab]cme', 'github.com/[^b]cme/*', 'github.com/acme/*/*']) {
+    assert.match(logged({ GOPRIVATE: pattern }), /::warning::.* covers modules of github\.com\/acme\/\*,/);
+    assert.match(logged({ GONOPROXY: pattern }), /::warning::/);
+  }
+  assert.doesNotMatch(logged({}), /::warning::/);
+  for (const pattern of ['other.example', 'githubXcom', 'github.com/acme/*/x', 'github.com/ac', 'github.com/[b]cme', 'github.com/[b-a]cme', 'github.com/[a-]cme', 'github.com/[-a]cme', 'github.com/[^]cme', 'github.com/[\\w]cme', 'github.com/acme/?', 'github.com/acme/[^b]', 'other.example github.com/acme', 'other.example, github.com/acme', '']) assert.doesNotMatch(logged({ GOPRIVATE: pattern }), /::warning::/);
+  // The input has wildcards too.
+  assert.match(logged({ GO_PRIVATE: 'github.com/a?', GOPRIVATE: 'github.com/a?' }), /::warning::/);
+  assert.doesNotMatch(logged({ GO_PRIVATE: 'github.com/*', GOPRIVATE: 'github.com/?' }), /::warning::/);
+  // GONOPROXY replaces GOPRIVATE here: this is how go is told to use a private proxy.
+  assert.doesNotMatch(logged({ GOPRIVATE: 'github.com/acme/*', GONOPROXY: 'none' }), /::warning::/);
 });
 test('go with a port writes both names go may look for, once', () => {
   const inputs = { ECOSYSTEM: 'go', REGISTRY_URL: 'https://go.example:8443/acme' };

@@ -41,7 +41,7 @@ its root, so `registry-url` is that host (the default `layout: subdomain`):
 | ansible   | `https://ansible.artify.monster/t/<tenant>` | `ANSIBLE_GALAXY_SERVER_LIST=artify` and that server's URL and token |
 | conan     | `https://conan.artify.monster`  | remote `artify`, placed first, and its `CONAN_LOGIN_USERNAME_ARTIFY`, `CONAN_PASSWORD_ARTIFY` |
 | conda     | `https://conda.artify.monster`  | `~/.netrc` (`0600`) and `ARTIFY_CONDA_CHANNEL`, for conda, mamba and micromamba |
-| go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`) and `GOPROXY=<registry-url>,https://proxy.golang.org,direct` |
+| go        | `https://go.artify.monster/<tenant>` | `~/.netrc` (`0600`), `GOPROXY=<registry-url>,https://proxy.golang.org,direct`, and `GONOSUMDB` with `go-private` |
 | helm      | `https://helm.artify.monster`   | `helm repo add artify`                                      |
 | huggingface | `https://huggingface.artify.monster` | `HF_ENDPOINT`, `HF_TOKEN`; needs `token-mode: exchange` |
 | nuget     | `https://nuget.artify.monster/t/<tenant>` | source `artify` and its `NuGetPackageSourceCredentials_artify` |
@@ -117,11 +117,10 @@ After the action has run with the ecosystem and `registry-url` of the table:
   - run: conda install -y -c "$ARTIFY_CONDA_CHANNEL" my-pkg
   - run: curl -fsS --netrc-file "${NETRC:-$HOME/.netrc}" -F package=@my-pkg-1.0.0-0.conda "$ARTIFY_CONDA_CHANNEL/upload"
 
-  # Go. Name your private modules in GONOSUMDB: go otherwise asks the public
-  # checksum database for them, which gives it their names and fails.
+  # Go. Name your private modules in the input `go-private`, e.g.
+  # `go-private: example.com/acme/*`: go otherwise asks the public checksum
+  # database for them, which gives it their names and fails.
   - run: go mod download
-    env:
-      GONOSUMDB: example.com/acme/*
 
   # Helm
   - run: helm install my-release artify/my-chart
@@ -225,7 +224,7 @@ being in every step's environment, and in package scripts, by default.
 credential configured for later steps has to wire it up itself. `export: token-only`
 does that for you: it writes only the credential (`$CARGO_HOME/credentials.toml`
 plus the static `CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS` for cargo; `~/.netrc`
-for go and conda; `~/.gem/credentials` for rubygems; env vars for the others), writes no client config file (`config.toml`), runs no CLI
+for go and conda, and `GONOSUMDB` with `go-private`; `~/.gem/credentials` for rubygems; env vars for the others), writes no client config file (`config.toml`), runs no CLI
 login, and does not export the generic `ARTIFY_TOKEN`.
 
 Use it when the repository owns its client config. A cargo workspace that
@@ -281,7 +280,7 @@ below mention it: the action appends it only when `export` is the literal
 | `pypi`    | `TWINE_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
 | `maven`   | `ARTIFY_MAVEN_*` unchanged — already all environment; `ARTIFY_TOKEN` is not exported |
 | `npm`     | **Refused** — the credential lives inside `~/.npmrc` alongside registry config |
-| `go`      | `~/.netrc` only; no `GOPROXY`                                            |
+| `go`      | `~/.netrc`, and `GONOSUMDB` with `go-private`; no `GOPROXY`              |
 | `conan`   | `CONAN_*_ARTIFY` only; no remote, so yours has to be named `artify`      |
 | `nuget`   | `NuGetPackageSourceCredentials_artify` only; no source, so yours has to be named `artify` |
 | `ansible` | `ANSIBLE_GALAXY_SERVER_*` unchanged — already all environment            |
@@ -323,8 +322,9 @@ For a deployment that serves every ecosystem under one base URL instead
 | `exchange-url` | no       | `/-/oidc/token` on the host of `registry-url` | Override for `layout: path-prefix` or other routing       |
 | `scopes`       | no       | — (binding's full grant) | Exchange only. Comma- or space-separated, e.g. `packages:read` |
 | `ttl-seconds`  | no       | — (server default)       | Exchange only. A positive whole number of seconds with no leading zero; the server may cap it |
-| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config, `token` output only; `token-only`: credential only (`credentials.toml` for cargo, `~/.netrc` for go and conda, `~/.gem/credentials` for rubygems, env vars for the others), no client config (see above) |
+| `export`       | no       | `true`                   | `false`: no `$GITHUB_ENV` or client config, `token` output only; `token-only`: credential only (`credentials.toml` for cargo, `~/.netrc` for go and conda, `GONOSUMDB` with `go-private`, `~/.gem/credentials` for rubygems, env vars for the others), no client config (see above) |
 | `cargo-registry-name` | no | `artify`               | `[registries.<name>]` in `$CARGO_HOME/config.toml` and `$CARGO_HOME/credentials.toml` |
+| `go-private`   | no       | —                        | Your private Go modules, separated by commas or spaces, e.g. `github.com/acme/*`. Added to what go already keeps from the public checksum database. If `go env -w` sets that, install go before this step |
 
 `scopes` or `ttl-seconds` with `token-mode: direct` is an error: the OIDC JWT
 cannot be narrowed, so a request for less must not quietly get more.

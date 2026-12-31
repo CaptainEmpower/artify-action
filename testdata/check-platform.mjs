@@ -30,7 +30,9 @@ holds('.npmrc', new RegExp(`^@acme:registry=https://npm\\.example\\.invalid/\n//
 holds('.netrc', new RegExp(`^machine go\\.example\\.invalid login token password ${jwt}$`, 'm'));
 assert.equal(process.env.NETRC, windows ? path.join(home, '.netrc') : undefined);
 assert.equal(process.env.GOPROXY, 'https://go.example.invalid/acme,https://proxy.golang.org,direct');
-if (process.env.NUGET === 'true') {
+const hosted = process.env.HOSTED === 'true'; // Not in the container: go and dotnet.
+assert.equal(process.env.GONOSUMDB, `${hosted ? 'corp.example,' : ''}example.com/acme/*`);
+if (hosted) {
   // Names of variables have no case on Windows.
   const name = Object.keys(process.env).find((key) => /^nugetpackagesourcecredentials_artify$/i.test(key));
   assert.ok(name?.endsWith('_artify') && process.env[name] === `Username=token;Password=${process.env.ARTIFY_TOKEN};ValidAuthenticationTypes=Basic`, 'no NuGet credential');
