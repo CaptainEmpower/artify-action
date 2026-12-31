@@ -311,11 +311,11 @@ test('go: an installed go says what it already keeps private, as `go env -w` may
 test('go: warns when go skips Artify for a private module', () => {
   const logged = (set) => ok({ ...GO, GO_PRIVATE: 'github.com/acme/*', ...set }).logged.join('\n');
   for (const pattern of ['github.com/acme/*', 'github.com/acme', 'github.com/', '*.com', 'other.example,github.com/ac?e', 'github.com/[ab]cme', 'github.com/[^b]cme/*', 'github.com/acme/*/*']) {
-    assert.match(logged({ GOPRIVATE: pattern }), /::warning::.* covers github\.com\/acme\/\*,/);
+    assert.match(logged({ GOPRIVATE: pattern }), /::warning::.* covers modules of github\.com\/acme\/\*,/);
     assert.match(logged({ GONOPROXY: pattern }), /::warning::/);
   }
   assert.doesNotMatch(logged({}), /::warning::/);
-  for (const pattern of ['other.example', 'githubXcom', 'github.com/acme/*/x', 'github.com/ac', 'github.com/[b]cme', 'github.com/[b-a]cme', 'github.com/acme/?', 'github.com/acme/[^b]', 'other.example github.com/acme', 'other.example, github.com/acme', '']) assert.doesNotMatch(logged({ GOPRIVATE: pattern }), /::warning::/);
+  for (const pattern of ['other.example', 'githubXcom', 'github.com/acme/*/x', 'github.com/ac', 'github.com/[b]cme', 'github.com/[b-a]cme', 'github.com/[a-]cme', 'github.com/[-a]cme', 'github.com/[^]cme', 'github.com/[\\w]cme', 'github.com/acme/?', 'github.com/acme/[^b]', 'other.example github.com/acme', 'other.example, github.com/acme', '']) assert.doesNotMatch(logged({ GOPRIVATE: pattern }), /::warning::/);
   // The input has wildcards too.
   assert.match(logged({ GO_PRIVATE: 'github.com/a?', GOPRIVATE: 'github.com/a?' }), /::warning::/);
   assert.doesNotMatch(logged({ GO_PRIVATE: 'github.com/*', GOPRIVATE: 'github.com/?' }), /::warning::/);

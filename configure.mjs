@@ -243,7 +243,8 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
 }
 
 /**
- * Whether go's pattern covers every module that a go-private pattern does. This is
+ * Whether go's pattern covers the modules of a go-private pattern: all of them, or
+ * with `/*` more at its end all that are deeper. This is
  * go's MatchPrefixPatterns, but the name it is given has wildcards too: only a `*`
  * covers a `*`, and a class covers no wildcard.
  */
@@ -253,12 +254,14 @@ function covers(pattern, module) {
     const source = glob.replace(/\[[^\]]+\]|[^\w]/g, (part) => {
       if (part === '*') return '.*';
       if (part === '?') return '[^*]';
-      return part.length > 1 ? `(?![*?])${part}` : `\\${part}`;
+      if (part.length === 1) return `\\${part}`;
+      // go matches nothing with a class like [a-] or [^], which RegExp takes.
+      return /^\[\^?([\w.~](-[\w.~])?)+\]$/.test(part) ? `(?![*?])${part}` : '[]';
     });
     try {
       return new RegExp(`^${source}$`).test(element);
     } catch {
-      return false; // Nor does go match anything with a malformed class.
+      return false; // [b-a]
     }
   };
   // Below the module's own path, `*` is every module there.
@@ -402,8 +405,9 @@ const CLIENTS = {
     // go ignores one slash at the end.
     const named = patterns(env.GO_PRIVATE).map((pattern) => pattern.replace(/\/$/, ''));
     // go takes a pattern it cannot read, a URL or its own `/...` for one that
-    // matches nothing, and then gives the names away. So this takes only what can
-    // match a module path, and not the classes ([ab]) that go also knows.
+    // matches nothing, and then gives the names away. So this refuses what cannot
+    // match a module path, but for a few names that no module can have (con, a~1),
+    // and the classes ([ab]) that go also knows.
     const canMatch = (pattern) => {
       const elements = pattern.split('/');
       return elements.every((element) => /^[\w.*?~-]+$/.test(element) && !/^\.|\.$/.test(element))
@@ -422,7 +426,7 @@ const CLIENTS = {
     // go skips the proxy, and so Artify, for what these patterns cover. go splits
     // them at commas alone.
     const skipped = named.filter((module) => (now.GONOPROXY || '').split(',').some((pattern) => covers(pattern, module)));
-    if (skipped.length) context.log(`::warning::GOPRIVATE or GONOPROXY covers ${skipped.join(', ')}, so go does not ask Artify for these modules`);
+    if (skipped.length) context.log(`::warning::GOPRIVATE or GONOPROXY covers modules of ${skipped.join(', ')}, so go does not ask Artify for what it covers`);
   },
 
   helm({ noTokenOnly, run, url, token }) {
