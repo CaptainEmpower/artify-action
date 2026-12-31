@@ -30,6 +30,7 @@ holds('.npmrc', new RegExp(`^@acme:registry=https://npm\\.example\\.invalid/\n//
 holds('.netrc', new RegExp(`^machine go\\.example\\.invalid login token password ${jwt}$`, 'm'));
 assert.equal(process.env.NETRC, windows ? path.join(home, '.netrc') : undefined);
 assert.equal(process.env.GOPROXY, 'https://go.example.invalid/acme,https://proxy.golang.org,direct');
+assert.equal(process.env.GONOSUMDB, 'example.com/acme/*');
 if (process.env.NUGET === 'true') {
   // Names of variables have no case on Windows.
   const name = Object.keys(process.env).find((key) => /^nugetpackagesourcecredentials_artify$/i.test(key));

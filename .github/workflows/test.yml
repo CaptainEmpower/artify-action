@@ -100,6 +100,7 @@ jobs:
         with:
           ecosystem: go
           registry-url: https://go.example.invalid/acme
+          go-private: example.com/acme/*
       # A real client, which the hosted images have.
       - uses: ./
         if: ${{ !matrix.container }}

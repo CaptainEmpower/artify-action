@@ -159,6 +159,7 @@ function cargoFileWithout(text, name) {
  *   CARGO_REGISTRY_NAME  cargo registry name (default artify): the
  *                        [registries.<name>] table in config.toml and
  *                        credentials.toml
+ *   GO_PRIVATE           optional patterns of private Go modules, for GONOSUMDB
  *   ARTIFY_TOKEN         the credential to configure
  *   EXPORT               true (default) | token-only. With token-only this writes
  *                        no client config file and runs no CLI login: it only
@@ -361,10 +362,24 @@ const CLIENTS = {
   // go takes the credential for a proxy from ~/.netrc.
   go(context) {
     context.requireTenantPath('https://go.artify.monster/acme');
+    const { env } = context;
+    const patterns = (text) => (text || '').split(/[\s,]+/).filter(Boolean);
+    const named = patterns(env.GO_PRIVATE);
+    // go takes a pattern it cannot read, or a URL, for one that matches nothing,
+    // and then gives the names away.
+    const wrong = named.find((pattern) => !/^[\w.*?~-]+(\/[\w.*?~-]+)*$/.test(pattern));
+    if (wrong) fail(`go-private must be module paths like github.com/acme/* (got '${wrong}')`);
     writeNetrc(context);
     // Go's own default list behind it: go asks the next one only after a 404 or
     // 410, so a refused token stops there.
     if (!context.tokenOnly) context.setEnv('GOPROXY', `${context.url},https://proxy.golang.org,direct`);
+    // Asked for by name, so with token-only too.
+    if (named.length) context.setEnv('GONOSUMDB', [...new Set([...patterns(env.GONOSUMDB), ...named])].join(','));
+    // Either one makes go skip the proxy, and so Artify, for these modules.
+    for (const name of ['GOPRIVATE', 'GONOPROXY']) {
+      const skipped = patterns(env[name]).filter((pattern) => named.includes(pattern));
+      if (skipped.length) context.log(`::warning::${name} has ${skipped.join(', ')}, so go does not ask Artify for these modules`);
+    }
   },
 
   helm({ noTokenOnly, run, url, token }) {

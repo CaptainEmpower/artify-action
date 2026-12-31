@@ -261,6 +261,24 @@ test('go: token-only writes the credential and no proxy', () => {
   assert.deepEqual(r.exported, {});
   assert.equal(r.file('.netrc'), 'machine go.artify.monster login token password tok123\n');
 });
+test('go: go-private keeps modules from the public checksum database, with token-only too', () => {
+  const GO_PRIVATE = ' github.com/acme/*, example.com/~x\n';
+  assert.equal(ok({ ...GO, GO_PRIVATE }).exported.GONOSUMDB, 'github.com/acme/*,example.com/~x');
+  assert.deepEqual(ok({ ...GO, GO_PRIVATE, EXPORT: 'token-only' }).exported, { GONOSUMDB: 'github.com/acme/*,example.com/~x' });
+  // What the job has already set stays, once.
+  const set = { GONOSUMDB: 'corp.example,github.com/acme/*' };
+  assert.equal(ok({ ...GO, ...set, GO_PRIVATE }).exported.GONOSUMDB, 'corp.example,github.com/acme/*,example.com/~x');
+});
+test('go: go-private refuses what go would match nothing with, and writes nothing', () => {
+  for (const GO_PRIVATE of ['https://github.com/acme', 'github.com/acme/', '/acme', 'github.com/[acme', 'a"b']) {
+    assert.ok(!refused({ ...GO, GO_PRIVATE }, /go-private must be module paths/).exists('.netrc'));
+  }
+});
+test('go: warns when GOPRIVATE makes go skip Artify', () => {
+  const GO_PRIVATE = 'github.com/acme/*';
+  assert.match(ok({ ...GO, GO_PRIVATE, GOPRIVATE: 'github.com/acme/*' }).logged.join('\n'), /::warning::GOPRIVATE has github\.com\/acme\/\*/);
+  assert.doesNotMatch(ok({ ...GO, GO_PRIVATE, GOPRIVATE: 'other.example' }).logged.join('\n'), /::warning::/);
+});
 test('go with a port writes both names go may look for, once', () => {
   const inputs = { ECOSYSTEM: 'go', REGISTRY_URL: 'https://go.example:8443/acme' };
   const { home } = ok(inputs);
