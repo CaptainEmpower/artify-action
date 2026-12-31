@@ -30,7 +30,7 @@ holds('.npmrc', new RegExp(`^@acme:registry=https://npm\\.example\\.invalid/\n//
 holds('.netrc', new RegExp(`^machine go\\.example\\.invalid login token password ${jwt}$`, 'm'));
 assert.equal(process.env.NETRC, windows ? path.join(home, '.netrc') : undefined);
 assert.equal(process.env.GOPROXY, 'https://go.example.invalid/acme,https://proxy.golang.org,direct');
-const hosted = process.env.HOSTED === 'true'; // The image has go and dotnet.
+const hosted = process.env.HOSTED === 'true'; // Not in the container: go and dotnet.
 assert.equal(process.env.GONOSUMDB, `${hosted ? 'corp.example,' : ''}example.com/acme/*`);
 if (hosted) {
   // Names of variables have no case on Windows.

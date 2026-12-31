@@ -96,7 +96,12 @@ jobs:
           ecosystem: npm
           registry-url: https://npm.example.invalid
           scope: '@acme'
-      # What go itself has stored must stay private too.
+      # What go itself has stored must stay private too. The macOS image has no go.
+      - uses: actions/setup-go@v5
+        if: ${{ !matrix.container }}
+        with:
+          go-version: stable
+          cache: false
       - run: go env -w GOPRIVATE=corp.example
         if: ${{ !matrix.container }}
       - uses: ./

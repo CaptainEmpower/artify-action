@@ -279,7 +279,7 @@ test('go: go-private takes any pattern that can match a module', () => {
 });
 test('go: go-private refuses what cannot match a module, and writes nothing', () => {
   const urls = ['https://github.com/acme', '/acme', 'github.com//acme', '/', 'github.com/[acme', 'a"b'];
-  const paths = ['github.com/acme/...', './acme', '../acme', 'GitHub.com/acme/*', 'acme/*', 'github.com/acme./x'];
+  const paths = ['github.com/acme/...', './acme', '../acme', 'GitHub.com/acme/*', 'acme/*', 'github.com/acme./x', '-github.com/acme'];
   for (const wrong of [...urls, ...paths]) {
     for (const GO_PRIVATE of [wrong, `github.com/acme/*, ${wrong}`]) {
       assert.ok(!refused({ ...GO, GO_PRIVATE }, /go-private must be module paths/).exists('.netrc'));
@@ -310,12 +310,15 @@ test('go: an installed go says what it already keeps private, as `go env -w` may
 });
 test('go: warns when go skips Artify for a private module', () => {
   const logged = (set) => ok({ ...GO, GO_PRIVATE: 'github.com/acme/*', ...set }).logged.join('\n');
-  for (const pattern of ['github.com/acme/*', 'github.com/acme', 'github.com/', '*.com', 'other.example,github.com/ac?e']) {
+  for (const pattern of ['github.com/acme/*', 'github.com/acme', 'github.com/', '*.com', 'other.example,github.com/ac?e', 'github.com/[ab]cme', 'github.com/[^b]cme/*', 'github.com/acme/*/*']) {
     assert.match(logged({ GOPRIVATE: pattern }), /::warning::.* covers github\.com\/acme\/\*,/);
     assert.match(logged({ GONOPROXY: pattern }), /::warning::/);
   }
   assert.doesNotMatch(logged({}), /::warning::/);
-  for (const pattern of ['other.example', 'githubXcom', 'github.com/acme/*/x', 'github.com/ac']) assert.doesNotMatch(logged({ GOPRIVATE: pattern }), /::warning::/);
+  for (const pattern of ['other.example', 'githubXcom', 'github.com/acme/*/x', 'github.com/ac', 'github.com/[b]cme', 'github.com/[b-a]cme', 'github.com/acme/?', 'github.com/acme/[^b]', 'other.example github.com/acme', 'other.example, github.com/acme', '']) assert.doesNotMatch(logged({ GOPRIVATE: pattern }), /::warning::/);
+  // The input has wildcards too.
+  assert.match(logged({ GO_PRIVATE: 'github.com/a?', GOPRIVATE: 'github.com/a?' }), /::warning::/);
+  assert.doesNotMatch(logged({ GO_PRIVATE: 'github.com/*', GOPRIVATE: 'github.com/?' }), /::warning::/);
   // GONOPROXY replaces GOPRIVATE here: this is how go is told to use a private proxy.
   assert.doesNotMatch(logged({ GOPRIVATE: 'github.com/acme/*', GONOPROXY: 'none' }), /::warning::/);
 });

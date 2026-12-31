@@ -243,6 +243,29 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
 }
 
 /**
+ * Whether go's pattern covers every module that a go-private pattern does. This is
+ * go's MatchPrefixPatterns, but the name it is given has wildcards too: only a `*`
+ * covers a `*`, and a class covers no wildcard.
+ */
+function covers(pattern, module) {
+  const elements = module.split('/');
+  const matches = (glob, element) => {
+    const source = glob.replace(/\[[^\]]+\]|[^\w]/g, (part) => {
+      if (part === '*') return '.*';
+      if (part === '?') return '[^*]';
+      return part.length > 1 ? `(?![*?])${part}` : `\\${part}`;
+    });
+    try {
+      return new RegExp(`^${source}$`).test(element);
+    } catch {
+      return false; // Nor does go match anything with a malformed class.
+    }
+  };
+  // Below the module's own path, `*` is every module there.
+  return pattern.replace(/\/$/, '').split('/').every((glob, n) => (n < elements.length ? matches(glob, elements[n]) : glob === '*'));
+}
+
+/**
  * What go uses for these two now. Setting GONOSUMDB replaces its default, which is
  * GOPRIVATE, and what `go env -w` stored, so only go knows all of it. Before go is
  * installed there is only the environment.
@@ -384,7 +407,7 @@ const CLIENTS = {
     const canMatch = (pattern) => {
       const elements = pattern.split('/');
       return elements.every((element) => /^[\w.*?~-]+$/.test(element) && !/^\.|\.$/.test(element))
-        && /^[a-z\d.*?-]+$/.test(elements[0]) && /[.*?]/.test(elements[0]);
+        && /^[a-z\d.*?][a-z\d.*?-]*$/.test(elements[0]) && /[.*?]/.test(elements[0]);
     };
     const wrong = named.find((pattern) => !canMatch(pattern));
     if (wrong !== undefined) fail(`go-private must be module paths like github.com/acme/* (got '${wrong}')`);
@@ -396,13 +419,9 @@ const CLIENTS = {
     const now = goSettings(env);
     // Asked for by name, so with token-only too.
     context.setEnv('GONOSUMDB', [...new Set([...patterns(now.GONOSUMDB), ...named])].join(','));
-    // go skips the proxy, and so Artify, for what these patterns cover.
-    const covers = (pattern, module) => {
-      const elements = module.split('/');
-      return pattern.replace(/\/$/, '').split('/').every((glob, n) => elements[n] !== undefined
-        && new RegExp(`^${glob.replace(/[^\w*?]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`).test(elements[n]));
-    };
-    const skipped = named.filter((module) => patterns(now.GONOPROXY).some((pattern) => covers(pattern, module)));
+    // go skips the proxy, and so Artify, for what these patterns cover. go splits
+    // them at commas alone.
+    const skipped = named.filter((module) => (now.GONOPROXY || '').split(',').some((pattern) => covers(pattern, module)));
     if (skipped.length) context.log(`::warning::GOPRIVATE or GONOPROXY covers ${skipped.join(', ')}, so go does not ask Artify for these modules`);
   },
 
