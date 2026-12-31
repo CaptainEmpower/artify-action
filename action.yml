@@ -66,7 +66,7 @@ inputs:
       `token` output. Use 'false' for a publish token, so only the step that
       reads the output holds it. 'token-only': deliver only the ecosystem's
       credential ($CARGO_HOME/credentials.toml + static provider env for cargo;
-      ~/.netrc for go and conda; ~/.gem/credentials for rubygems; env vars for the others), without writing client config files like
+      ~/.netrc for go and conda, and GONOSUMDB with go-private; ~/.gem/credentials for rubygems; env vars for the others), without writing client config files like
       config.toml, running a CLI login, or exporting the generic ARTIFY_TOKEN.
       Use it when the repository owns its client config -- a cargo workspace
       that must commit [registries.<name>] for Dependabot, for instance.
@@ -91,8 +91,11 @@ inputs:
       Your private Go modules (ecosystem=go), as patterns separated by commas or
       spaces, e.g. github.com/acme/*. Exported as GONOSUMDB, so go does not ask the
       public checksum database for them, which would give it their names and fail.
-      A GONOSUMDB that is already set is added to. Do not name them in GOPRIVATE:
-      go would then skip Artify for them.
+      It is added to what go already keeps private: GONOSUMDB, or else GOPRIVATE,
+      from the environment or, when go is installed before this step, `go env -w`.
+      A pattern covers all modules under it. /... and [ab] are not supported. Do not
+      name these modules in GOPRIVATE without GONOPROXY=none: go would then skip
+      Artify for them.
     required: false
     default: ''
 

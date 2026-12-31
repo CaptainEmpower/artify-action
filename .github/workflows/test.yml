@@ -96,6 +96,9 @@ jobs:
           ecosystem: npm
           registry-url: https://npm.example.invalid
           scope: '@acme'
+      # What go itself has stored must stay private too.
+      - run: go env -w GOPRIVATE=corp.example
+        if: ${{ !matrix.container }}
       - uses: ./
         with:
           ecosystem: go
@@ -116,7 +119,7 @@ jobs:
       - name: The clients are configured with the token of the last step that ran
         env:
           REFUSED: ${{ steps.refused.outcome }}
-          NUGET: ${{ !matrix.container }}
+          HOSTED: ${{ !matrix.container }}
         run: node testdata/check-platform.mjs all
 
   # The action end to end, as a consumer runs it: `uses: ./` mints a real OIDC

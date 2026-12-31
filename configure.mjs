@@ -243,6 +243,18 @@ export function configure(env, { setEnv, log = console.log, platform = process.p
 }
 
 /**
+ * What go uses for these two now. Setting GONOSUMDB replaces its default, which is
+ * GOPRIVATE, and what `go env -w` stored, so only go knows all of it. Before go is
+ * installed there is only the environment.
+ */
+function goSettings(env) {
+  // `local`: a go.mod here that asks for a newer go would have this one download it.
+  const go = spawnSync('go', ['env', '-json', 'GONOSUMDB', 'GONOPROXY'], { env: { ...env, GOTOOLCHAIN: 'local' }, encoding: 'utf8' });
+  if (!go.error && go.status === 0) return JSON.parse(go.stdout);
+  return { GONOSUMDB: env.GONOSUMDB || env.GOPRIVATE, GONOPROXY: env.GONOPROXY || env.GOPRIVATE };
+}
+
+/**
  * The credential for the clients that read ~/.netrc, for this host only. Any
  * entry the file has for the host is replaced: go and curl use the first one,
  * conda the last. Go 1.24 and later look for the port as well, the others don't.
@@ -364,22 +376,34 @@ const CLIENTS = {
     context.requireTenantPath('https://go.artify.monster/acme');
     const { env } = context;
     const patterns = (text) => (text || '').split(/[\s,]+/).filter(Boolean);
-    const named = patterns(env.GO_PRIVATE);
-    // go takes a pattern it cannot read, or a URL, for one that matches nothing,
-    // and then gives the names away.
-    const wrong = named.find((pattern) => !/^[\w.*?~-]+(\/[\w.*?~-]+)*$/.test(pattern));
-    if (wrong) fail(`go-private must be module paths like github.com/acme/* (got '${wrong}')`);
+    // go ignores one slash at the end.
+    const named = patterns(env.GO_PRIVATE).map((pattern) => pattern.replace(/\/$/, ''));
+    // go takes a pattern it cannot read, a URL or its own `/...` for one that
+    // matches nothing, and then gives the names away. So this takes only what can
+    // match a module path, and not the classes ([ab]) that go also knows.
+    const canMatch = (pattern) => {
+      const elements = pattern.split('/');
+      return elements.every((element) => /^[\w.*?~-]+$/.test(element) && !/^\.|\.$/.test(element))
+        && /^[a-z\d.*?-]+$/.test(elements[0]) && /[.*?]/.test(elements[0]);
+    };
+    const wrong = named.find((pattern) => !canMatch(pattern));
+    if (wrong !== undefined) fail(`go-private must be module paths like github.com/acme/* (got '${wrong}')`);
     writeNetrc(context);
     // Go's own default list behind it: go asks the next one only after a 404 or
     // 410, so a refused token stops there.
     if (!context.tokenOnly) context.setEnv('GOPROXY', `${context.url},https://proxy.golang.org,direct`);
+    if (!named.length) return;
+    const now = goSettings(env);
     // Asked for by name, so with token-only too.
-    if (named.length) context.setEnv('GONOSUMDB', [...new Set([...patterns(env.GONOSUMDB), ...named])].join(','));
-    // Either one makes go skip the proxy, and so Artify, for these modules.
-    for (const name of ['GOPRIVATE', 'GONOPROXY']) {
-      const skipped = patterns(env[name]).filter((pattern) => named.includes(pattern));
-      if (skipped.length) context.log(`::warning::${name} has ${skipped.join(', ')}, so go does not ask Artify for these modules`);
-    }
+    context.setEnv('GONOSUMDB', [...new Set([...patterns(now.GONOSUMDB), ...named])].join(','));
+    // go skips the proxy, and so Artify, for what these patterns cover.
+    const covers = (pattern, module) => {
+      const elements = module.split('/');
+      return pattern.replace(/\/$/, '').split('/').every((glob, n) => elements[n] !== undefined
+        && new RegExp(`^${glob.replace(/[^\w*?]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`).test(elements[n]));
+    };
+    const skipped = named.filter((module) => patterns(now.GONOPROXY).some((pattern) => covers(pattern, module)));
+    if (skipped.length) context.log(`::warning::GOPRIVATE or GONOPROXY covers ${skipped.join(', ')}, so go does not ask Artify for these modules`);
   },
 
   helm({ noTokenOnly, run, url, token }) {
