@@ -399,10 +399,13 @@ commits no `Cargo.lock`, set `from-published-crate`:
 
 The step then downloads each crate from the registry, checks it against the
 index, and generates the SBOM from the `Cargo.lock` the crate was published with.
-When it runs does not matter: run the workflow again to attach what is missing,
-also from a later commit. The same crate gives the same SBOM, so nothing is attached twice. A crate
-that is yanked, or whose version is not in the registry, is skipped with a
-warning. Let the step run after a failed publish too
+Run the workflow again to attach what is missing, also from a later commit, as
+long as the crate still has that version there: names and versions come from the
+checkout. The same crate gives the same SBOM, so nothing is attached twice. A
+crate that is yanked, or whose version is not in the registry, is skipped with a
+warning. One that was published without a `Cargo.lock` (a library packaged by
+cargo before 1.84, or with `--exclude-lockfile`) is a failure: nothing records
+its versions. Let the step run after a failed publish too
 (`if: ${{ !cancelled() }}`), and the crates uploaded before the failure get
 theirs.
 

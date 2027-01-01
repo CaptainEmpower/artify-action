@@ -1501,14 +1501,14 @@ const cases = {
 
   async 'from-published-crate generates from the published crate and its lockfile, and skips what is not there'() {
     const root = sandbox();
-    const names = ['mine', 'bare', 'swapped', 'yanked', 'absent'];
-    const { ws, env } = fakeCargo(root, names.map((name) => ({ name, version: '0.1.0', dir: name })));
+    const names = ['mine', 'bare', 'swapped', 'yanked', 'absent', 'unfetched', 'empty', 'replaced'];
+    const { ws, env } = fakeCargo(root, names.map((name) => ({ name, version: '0.1.0', dir: name, dependencies: name === 'mine' ? [{ kind: null }] : [] })));
     // The checkout's own lockfile, which must not be read.
     fs.writeFileSync(path.join(ws, 'Cargo.lock'), 'checkout');
     const crate = (name, lock = 'published') => execFileSync('tar', ['-czf', '-', `${name}-0.1.0`], {
       cwd: write(sandbox(), { [`${name}-0.1.0/Cargo.toml`]: 'x', ...(lock && { [`${name}-0.1.0/Cargo.lock`]: lock }) }),
     });
-    const crates = { mine: crate('mine'), bare: crate('bare', ''), swapped: crate('swapped'), yanked: crate('yanked') };
+    const crates = { mine: crate('mine'), bare: crate('bare', ''), swapped: crate('swapped'), yanked: crate('yanked'), unfetched: crate('unfetched'), empty: crate('empty', 'none'), replaced: crate('replaced', 'local') };
     const seen = [];
     const fetch = async (url, init) => {
       const { pathname } = new URL(url);
@@ -1517,7 +1517,8 @@ const cases = {
       if (name) return new Response(crates[name]);
       const entry = pathname.split('/').pop();
       if (!crates[entry]) return new Response('', { status: 404 });
-      return new Response(JSON.stringify({ vers: '0.1.0', yanked: entry === 'yanked', cksum: entry === 'swapped' ? 'f'.repeat(64) : sha256(crates[entry]) }));
+      // Another version comes first, which is neither this file nor to be skipped for.
+      return new Response(`${JSON.stringify({ vers: '0.0.9', yanked: true, cksum: '0' })}\n${JSON.stringify({ vers: '0.1.0', yanked: entry === 'yanked', cksum: entry === 'swapped' ? 'f'.repeat(64) : sha256(crates[entry]) })}\n`);
     };
     await withEnv({ ...env, ARTIFY_TOKEN: SECRET }, async () => {
       const first = await planned(ws, { ecosystem: 'cargo', packages: names.join(' '), fromPublished: 'true' });
@@ -1535,24 +1536,30 @@ const cases = {
         const [command, ...args] = process.argv.slice(2);
         const manifest = args[args.indexOf('--manifest-path') + 1];
         fs.appendFileSync(${JSON.stringify(path.join(root, 'published.log'))}, JSON.stringify({ command, args, cwd: process.cwd(), lock: fs.readFileSync(path.join(path.dirname(manifest), 'Cargo.lock'), 'utf8') }) + '\\n');
-        if (command === 'metadata') console.log(JSON.stringify({ packages: [{ manifest_path: manifest }] }));`);
+        if (command === 'fetch' && manifest.includes('unfetched-')) { console.error('the lock file needs an update'); process.exit(1); }
+        if (command === 'metadata') console.log(JSON.stringify({ packages: [{ manifest_path: manifest, dependencies: manifest.includes('empty-') ? [{ kind: null }] : [] }] }));`);
       const generator = path.join(root, 'bin/cargo-cyclonedx');
       fs.writeFileSync(generator, `#!${process.execPath}
         const fs = require('fs'), path = require('path');
         if (JSON.stringify(process.env).includes(${JSON.stringify(SECRET)})) throw new Error('the generator has the token');
         const dir = path.dirname(process.argv[process.argv.indexOf('--manifest-path') + 1]);
+        const lock = fs.readFileSync(path.join(dir, 'Cargo.lock'), 'utf8');
         fs.writeFileSync(path.join(dir, process.argv[process.argv.indexOf('--override-filename') + 1] + '.json'), JSON.stringify({
-          bomFormat: 'CycloneDX', serialNumber: 'random', metadata: { timestamp: 'now', component: { name: 'mine', version: '0.1.0', 'bom-ref': 'path+file://' + dir + '#0.1.0' } },
-          components: [{ name: fs.readFileSync(path.join(dir, 'Cargo.lock'), 'utf8') }] }));`, { mode: 0o755 });
+          bomFormat: 'CycloneDX', serialNumber: 'random', metadata: { timestamp: 'now', component: { name: path.basename(dir).slice(0, -6), version: '0.1.0', 'bom-ref': 'path+file://' + dir + '#0.1.0' } },
+          components: lock === 'none' ? [] : [{ name: lock, ...(lock === 'local' && { 'bom-ref': 'path+file:///elsewhere#itoa@1.0.0' }) }] }));`, { mode: 0o755 });
       await generatePublished(made, { work, fetchTool: async () => generator });
       assert.deepEqual(made.subjects.map((s) => s.name), ['mine']);
       const bom = JSON.parse(fs.readFileSync(made.subjects[0].documents[0].file, 'utf8'));
       assert.deepEqual(bom, { bomFormat: 'CycloneDX', metadata: { component: { name: 'mine', version: '0.1.0', 'bom-ref': 'path+file://#0.1.0' } }, components: [{ name: 'published' }] });
-      assert.equal(made.problems.length, 2);
+      assert.equal(made.problems.length, 5);
       assert.match(made.problems[0], /swapped@0\.1\.0.*not the file the registry lists/);
       assert.match(made.problems[1], /bare@0\.1\.0.*published without a Cargo\.lock/);
+      assert.match(made.problems[2], /unfetched@0\.1\.0.*needs an update/);
+      assert.match(made.problems[3], /empty@0\.1\.0.*lists no component, but the package has dependencies/);
+      assert.match(made.problems[4], /replaced@0\.1\.0.*took local from a directory/);
+      assert.ok(!fs.existsSync(path.join(made.subjects[0].documents[0].file, '../mine-0.1.0')), 'the unpacked crate is removed');
       const ran = fs.readFileSync(path.join(root, 'published.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-      assert.ok(ran.every((r) => r.lock === 'published' && r.cwd === fs.realpathSync(ws)), 'cargo reads the crate, with the configuration of the checkout');
+      assert.ok(ran.every((r) => r.lock !== 'checkout' && r.cwd === fs.realpathSync(ws)), 'cargo reads the crate, with the configuration of the checkout');
       assert.ok(ran.find((r) => r.command === 'fetch').args.includes('--locked'));
     });
     // A dry run has no token, so it checks the checkout.
@@ -1560,6 +1567,16 @@ const cases = {
       const { cargoCrates } = fakeCargo(root, [{ name: 'mine', version: '0.1.0', dir: 'mine' }]);
       const dry = await planned(ws, { ecosystem: 'cargo', packages: 'mine', fromPublished: 'true', dryRun: true }, { cargoCrates });
       assert.deepEqual([dry.problems, dry.subjects[0].documents.length], [[], 1]);
+      // And through the action's own entry point, where a check left to published.js would be left out.
+      const out = coreStub();
+      const info = [];
+      out.core.info = (line) => info.push(line);
+      await withEnv({
+        RUNNER_TEMP: sandbox(), GITHUB_WORKSPACE: ws, ATTEST_ECOSYSTEM: 'cargo', ATTEST_TENANT: 'acme', ATTEST_VISIBILITY: 'private', ATTEST_PACKAGES: 'mine',
+        ATTEST_SBOM: 'true', ATTEST_FROM_PUBLISHED: 'true', ATTEST_DRY_RUN: 'true',
+      }, () => planRun({ core: out.core }, { fetchTool: fakeTool(root, { cargoCrates }).fetchTool }));
+      assert.equal(out.failed, null);
+      assert.ok(info.some((line) => /dry run: would attach SBOM to mine@0\.1\.0/.test(line)), info.join('\n'));
     });
     await assert.rejects(planned(root, { fromPublished: 'true' }), /from-published-crate is for cargo/);
     await assert.rejects(planned(root, { ecosystem: 'cargo', fromPublished: 'yes' }), /must be 'true' or 'false'/);

@@ -35,7 +35,8 @@ inputs:
       with the Cargo.lock it was published with, not from this checkout. Name
       every crate the workflow may publish: one whose version is not in the
       registry, or is yanked, is skipped with a warning, and running the
-      workflow again, also from a later commit, attaches what is still missing.
+      workflow again attaches what is still missing, as long as the checkout
+      has the same version. A crate published without a Cargo.lock is a failure.
       The token needs packages:read as well. A dry run checks the checkout
       instead. SBOMs only: not with sbom: false, sbom-file, sbom-files,
       provenance-bundle, sign-provenance-files or vex-files. 'false' (default):

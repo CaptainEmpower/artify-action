@@ -221,6 +221,8 @@ async function npmSboms([subject], ctx) {
 
 // ---------------------------------------------------------------------- cargo
 
+const needsOthers = (p) => p.dependencies.some((d) => d.kind !== 'dev' && !d.optional);
+
 function cargoSubjects(dir, wanted, env) {
   const manifest = path.join(dir, 'Cargo.toml');
   if (!fs.existsSync(manifest)) throw new ConfigError(`no Cargo.toml in ${dir}; set working-directory to the crate or workspace you published`);
@@ -231,7 +233,7 @@ function cargoSubjects(dir, wanted, env) {
     dir: path.dirname(p.manifest_path),
     manifest: p.manifest_path,
     publishable: !(Array.isArray(p.publish) && p.publish.length === 0),
-    hasDependencies: p.dependencies.some((d) => d.kind !== 'dev' && !d.optional),
+    hasDependencies: needsOthers(p),
     root: metadata.workspace_root,
   }));
   if (wanted.length > 0) {
@@ -276,7 +278,7 @@ function cargoEnv(home, env = process.env) {
 
 // `configured` is where cargo runs, for the .cargo/config.toml and toolchain
 // it finds from there. `published`: what is in `root` is a published crate, so
-// its own lockfile decides, and nothing may be resolved again.
+// its own lockfile and manifest decide, and nothing may be resolved again.
 async function cargoSboms(subjects, { work, env, io, log, fetchTool, configured = subjects[0].root, published = false }) {
   const { root } = subjects[0];
   const manifest = path.join(root, 'Cargo.toml');
@@ -296,6 +298,7 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool, configured 
       log(`artify-attest: ${err.message}; generating the SBOM from the crates already downloaded`);
     }
     const members = JSON.parse(exec('cargo', ['metadata', '--no-deps', '--format-version=1', '--manifest-path', manifest], { cwd: configured, env })).packages;
+    if (published) subjects[0].hasDependencies = needsOthers(members[0]);
     written = members.map((p) => path.join(path.dirname(p.manifest_path), `${output}.json`));
     const cli = await fetchTool('cargo-cyclonedx', work, env, io);
     exec(cli, ['cyclonedx', '--manifest-path', manifest, '--format', 'json', '--spec-version', '1.6', '--target', 'all', '--override-filename', output], { cwd: configured, env });
@@ -306,6 +309,9 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool, configured 
       const bom = JSON.parse(text.replaceAll(prefix, 'file://'));
       const { name, version } = bom.metadata?.component ?? {};
       if (name !== s.name || version !== s.version) throw new Error(`the SBOM of ${s.name}@${s.version} says it is about ${name}@${version}`);
+      // A published crate depends on registries only: the configuration cargo found put a directory in their place.
+      const local = published && bom.components?.find((c) => c['bom-ref']?.startsWith('path+file:'));
+      if (local) throw new Error(`cargo took ${local.name} from a directory, as \`paths\` or \`[patch]\` in .cargo/config.toml says, not from a registry`);
       return bom;
     });
   } finally {
@@ -318,14 +324,15 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool, configured 
 async function generatePublished(plan, { work, io, log = () => {}, fetchTool = pinnedTool }) {
   const env = cargoEnv(path.join(work, 'published-home'));
   const kept = [];
-  for (const { published, configured, hasDependencies, ...subject } of plan.subjects) {
+  for (const { published, configured, ...subject } of plan.subjects) {
     const { name, version } = subject;
     try {
       const root = unpack(fs.readFileSync(path.join(published, 'crate')), published, `${name}-${version}`);
-      const [bom] = await cargoSboms([{ name, version, dir: root, root }], { work, env, io, log, fetchTool, configured, published: true });
+      const crate = { name, version, dir: root, root };
+      const [bom] = await cargoSboms([crate], { work, env, io, log, fetchTool, configured, published: true });
       const file = path.join(published, 'sbom.cdx.json');
       // No time in it: the same crate gives the same bytes, whichever commit asks.
-      writeJson(file, settle(bom, { name, hasDependencies }));
+      writeJson(file, settle(bom, crate));
       log(`artify-attest: SBOM of ${name}@${version}, from the published crate, lists ${bom.components?.length ?? 0} component(s)`);
       kept.push({ ...subject, documents: [{ kind: 'SBOM', file }] });
     } catch (err) {
@@ -488,7 +495,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
     });
   } else if (fromPublished === 'true' && !dryRun) {
     // published.js fills these in, with the token this step is not given.
-    subjects.forEach((s, i) => Object.assign(s, { configured: dir, hasDependencies: found[i].hasDependencies }));
+    for (const s of subjects) s.configured = dir;
   } else if (sbom === 'true') {
     await attempt('no SBOM was generated', async () => {
       const boms = await GENERATE[ecosystem](found, { work, env, io, log, warn, fetchTool, exec, lockfile, workspace: realWorkspace });
@@ -565,7 +572,7 @@ function reportDryRun(core, { subjects, problems }) {
 }
 
 // The github-script entry point.
-async function run({ core }) {
+async function run({ core }, { fetchTool = pinnedTool } = {}) {
   const e = process.env;
   try {
     const dryRun = e.ATTEST_DRY_RUN || 'false';
@@ -599,6 +606,7 @@ async function run({ core }) {
       io: { log: (line) => core.warning(line) },
       log: (line) => core.info(line),
       warn: (line) => core.warning(line),
+      fetchTool,
     });
     if (dryRun === 'true') reportDryRun(core, result);
     else core.setOutput('plan', result.planFile);
