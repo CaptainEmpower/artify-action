@@ -21,22 +21,25 @@ const isFile = (file) => fs.statSync(file, { throwIfNoEntry: false })?.isFile() 
 
 // The statement names the commit GitHub says the run is about. A job that has
 // checked out another one would sign a false statement, for good: refuse.
-//
-// In a container job the checkout belongs to another user, and git then reads it
-// only if the user's own configuration trusts it: hence a HOME for this one call.
 function assertCheckout(dir, commit, work) {
-  const home = fs.mkdtempSync(path.join(work, 'git-'));
-  fs.writeFileSync(path.join(home, '.gitconfig'), '[safe]\n\tdirectory = *\n');
-  const { GIT_CONFIG_GLOBAL, ...env } = process.env;
-  let head;
-  try {
-    head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, env: { ...env, HOME: home }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  } catch (err) {
-    throw new Error(`cannot tell which commit is checked out: ${String(err.stderr || err.message).trim()}`);
-  }
+  const head = checkedOut(dir, work);
   if (head !== commit) {
     throw new Error(`the checkout is at ${head}, but this run is about ${commit}, which is what the signature would say. ` +
       'Run the workflow on the commit to publish; a package in a git submodule cannot be signed for this way');
+  }
+}
+
+// The commit that is checked out in `dir`.
+// In a container job the checkout belongs to another user, and git then reads it
+// only if the user's own configuration trusts it: hence a HOME for this one call.
+function checkedOut(dir, work) {
+  const home = fs.mkdtempSync(path.join(work, 'git-'));
+  fs.writeFileSync(path.join(home, '.gitconfig'), '[safe]\n\tdirectory = *\n');
+  const { GIT_CONFIG_GLOBAL, ...env } = process.env;
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, env: { ...env, HOME: home }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  } catch (err) {
+    throw new Error(`cannot tell which commit is checked out: ${String(err.stderr || err.message).trim()}`);
   }
 }
 
@@ -95,4 +98,4 @@ function predicateFrom(claims, server = 'https://github.com') {
   };
 }
 
-module.exports = { archives, assertCheckout, predicateFrom, PREDICATE_TYPE };
+module.exports = { archives, assertCheckout, checkedOut, predicateFrom, PREDICATE_TYPE };
