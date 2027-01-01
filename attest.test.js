@@ -12,6 +12,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const { createPublicKey, generateKeyPairSync, verify, X509Certificate } = require('node:crypto');
 const { run: planRun, plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
 const { fetchTool, TOOLS } = require('./attest/tools.js');
@@ -20,7 +21,8 @@ const { normalizeVersion } = require('./attest/pypi-names.js');
 const { installed } = require('./attest/python-locks.js');
 const { satisfies, poetrySatisfies } = require('./attest/pypi-ranges.js');
 const { keepFromCheckout, fileIn } = require('./attest/from-checkout.js');
-const { prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
+const { signStatement } = require('./attest/sigchain.js');
+const { assertPublic, prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
 const SECRET = 'publish-token-1f9c';
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -34,7 +36,7 @@ const write = (root, files) => {
 };
 const INPUTS = {
   ecosystem: 'npm', tenant: 'acme', workingDirectory: '.', packages: '', sbom: 'true',
-  sbomFile: '', provenanceBundle: '', onFailure: 'warn',
+  sbomFile: '', provenanceBundle: '', onFailure: 'warn', visibility: 'public',
 };
 
 // A generator that records its environment, arguments and directory, then
@@ -123,6 +125,19 @@ const vexDoc = (statements = [claim()], over = {}) => ({
 const about = (id, part = 'pkg:npm/ms@2.1.3') => ({ '@id': id, subcomponents: [{ '@id': part }] });
 const VEX_ONLY = { sbom: 'false', vexFiles: 'vex' };
 
+// A certificate for a key, as far as Node reads one. Nobody signed it.
+function certificateFor(publicKey) {
+  const der = (tag, ...parts) => {
+    const body = Buffer.concat(parts);
+    const length = body.length < 128 ? [body.length] : body.length < 256 ? [0x81, body.length] : [0x82, body.length >> 8, body.length & 255];
+    return Buffer.concat([Buffer.from([tag, ...length]), body]);
+  };
+  const algorithm = der(0x30, der(0x06, Buffer.from('2a8648ce3d040302', 'hex')));
+  const validity = der(0x30, der(0x17, Buffer.from('260101000000Z')), der(0x17, Buffer.from('360101000000Z')));
+  const body = der(0x30, der(0xa0, der(0x02, Buffer.from([2]))), der(0x02, Buffer.from([1])), algorithm, der(0x30), validity, der(0x30), publicKey.export({ type: 'spki', format: 'der' }));
+  return `-----BEGIN CERTIFICATE-----\n${der(0x30, body, algorithm, der(0x03, Buffer.from([0, 0]))).toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+}
+
 // A store that answers each request with the next scripted response.
 function store(responses) {
   const calls = [];
@@ -187,7 +202,7 @@ function signing({ entries = {}, rows = {}, bundles = {}, put = {}, probe = 400,
     runs: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []),
     async all(root, inputs = {}, { ecosystem = 'npm', identity = env, claims, commit } = {}) {
       const p = await planned(root, { ...VEX_ONLY, signVex: 'true', ecosystem, ...inputs }, { commit });
-      const plan = { subjects: p.subjects, problems: p.problems };
+      const plan = { subjects: p.subjects, problems: p.problems, instance: p.instance };
       await prepare(plan, { ...target, ecosystem, work, registry: `https://registry/${ecosystem}/`, signer: 'acme/app', claims }, io);
       const requests = calls.length;
       await sign(plan, { work, env: identity, fetchTool: async () => program }, io);
@@ -1551,6 +1566,99 @@ const cases = {
       assert.deepEqual(r.subjects[0].documents, []);
     }
   },
+  'a private repository is signed for with sigchain, and never by surprise with the public instance'() {
+    const root = write(sandbox(), { 'vex/a.openvex.json': vexDoc() });
+    const at = { sigchainCaUrl: 'https://ca.test', sigchainTsaUrl: 'https://tsa.test' };
+    const instance = async (inputs) => (await planned(root, { ...VEX_ONLY, signVex: 'true', ...inputs })).instance;
+    const refused = (inputs, why) => assert.rejects(instance(inputs), why);
+    return (async () => {
+      for (const visibility of ['private', 'internal', '', 'PUBLIC']) {
+        await refused({ visibility }, /not in service yet/);
+        assert.equal((await instance({ visibility, ...at })).name, 'sigchain');
+      }
+      assert.deepEqual(await instance({ visibility: 'public' }), { name: 'public', asked: false });
+      assert.deepEqual(await instance({ visibility: 'private', sigstoreInstance: 'public' }), { name: 'public', asked: true });
+      assert.equal((await instance({ visibility: 'public', sigstoreInstance: 'sigchain', ...at })).name, 'sigchain');
+      await refused({ sigstoreInstance: 'fulcio' }, /must be 'sigchain' or 'public'/);
+      await refused({ visibility: 'private', sigchainCaUrl: 'https://ca.test' }, /together/);
+      await refused({ visibility: 'private', sigchainCaUrl: 'http://ca.test', sigchainTsaUrl: 'https://tsa.test' }, /https/);
+      await refused({ visibility: 'private', sigchainCaUrl: 'https://one.test/ca', sigchainTsaUrl: 'https://one.test/tsa' }, /two hosts/);
+      // Nothing to sign: whatever the repository, no instance is needed.
+      assert.equal((await planned(root, { ...VEX_ONLY, visibility: 'private' })).instance, undefined);
+
+      // GitHub's word in the token counts more than the event's.
+      const claims = (visibility) => ({ repository_visibility: visibility });
+      assert.throws(() => assertPublic({ name: 'public' }, claims('private')), /GitHub says it is private/);
+      assert.throws(() => assertPublic({ name: 'public' }, {}), /unknown visibility/);
+      assertPublic({ name: 'public' }, claims('public'));
+      assertPublic({ name: 'public', asked: true }, claims('private'));
+      assertPublic({ name: 'sigchain' }, claims('private'));
+      const plan = { subjects: [{ name: 'x', version: '1', documents: [{ kind: 'VEX', file: 'x', sign: true, statement: 'x' }] }], problems: [] };
+      await assert.rejects(sign(plan, { work: root, env: {} }), /does not say which Sigstore instance/);
+    })();
+  },
+
+  async 'sigchain signs a statement: a token for each authority, a key used once, and no cosign'() {
+    const calls = [];
+    const jwt = (audience) => ['h', Buffer.from(JSON.stringify({ sub: 'repo:acme/app:ref:refs/heads/main', aud: audience })).toString('base64url'), 's'].join('.');
+    let fault;
+    const io = {
+      sleep: async () => {},
+      random: () => 0,
+      fetch: async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url, init, body });
+        assert.equal(init.redirect, 'manual');
+        if (url === 'https://ca.test/api/v2/signingCert') {
+          if (fault === 'ca') return new Response(JSON.stringify({ error: 'forbidden', message: 'not linked to a tenant' }), { status: 403 });
+          const { content } = body.publicKeyRequest.publicKey;
+          const key = fault === 'key' ? generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey : createPublicKey(content);
+          return new Response(JSON.stringify({ signedCertificateDetachedSct: { chain: { certificates: [certificateFor(key)] } } }));
+        }
+        assert.equal(url, 'https://tsa.test/api/v1/timestamp');
+        return new Response(Buffer.from('timestamp'), { status: fault === 'tsa' ? 403 : 201 });
+      },
+    };
+    const at = { ca: 'https://ca.test', tsa: 'https://tsa.test' };
+    const statement = Buffer.from('{"_type":"x"}');
+    const bundle = await signStatement(statement, at, async (audience) => jwt(audience), io);
+
+    const [issue, stamp] = calls;
+    const tokenIn = (token) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url')).aud;
+    assert.equal(tokenIn(issue.body.credentials.oidcIdentityToken), 'https://ca.test');
+    assert.equal(tokenIn(stamp.init.headers.authorization.replace('Bearer ', '')), 'https://tsa.test');
+    const asked = createPublicKey(issue.body.publicKeyRequest.publicKey.content);
+    assert.ok(verify('sha256', Buffer.from('repo:acme/app:ref:refs/heads/main'), asked, Buffer.from(issue.body.publicKeyRequest.proofOfPossession, 'base64')));
+    const signature = Buffer.from(bundle.dsseEnvelope.signatures[0].sig, 'base64');
+    const signed = Buffer.from('DSSEv1 28 application/vnd.in-toto+json 13 {"_type":"x"}');
+    const leaf = new X509Certificate(Buffer.from(bundle.verificationMaterial.certificate.rawBytes, 'base64'));
+    assert.ok(verify('sha256', signed, leaf.publicKey, signature));
+    assert.equal(stamp.body.artifactHash, createHash('sha256').update(signature).digest('base64'));
+    assert.equal(Buffer.from(bundle.verificationMaterial.timestampVerificationData.rfc3161Timestamps[0].signedTimestamp, 'base64').toString(), 'timestamp');
+    assert.deepEqual(Buffer.from(bundle.dsseEnvelope.payload, 'base64'), statement);
+
+    for (const [name, why] of Object.entries({ ca: /certificate authority answered 403: forbidden: not linked/, tsa: /timestamp authority answered 403/, key: /not for the key it was asked for/ })) {
+      fault = name;
+      await assert.rejects(signStatement(statement, at, async (audience) => jwt(audience), io), why);
+    }
+
+    // Through the action's own step: cosign is never fetched, and a failure is reported, not signed elsewhere.
+    for (const broken of [undefined, 'ca']) {
+      fault = broken;
+      const work = write(sandbox(), { 's.json': statement });
+      const plan = { instance: { name: 'sigchain', authorities: at }, problems: [], subjects: [{ name: 'x', version: '1', documents: [{ kind: 'provenance', file: 'p', sign: true, statement: path.join(work, 's.json') }] }] };
+      await sign(plan, { work, env: { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc' }, idToken: async (a) => jwt(a), fetchTool: () => assert.fail('cosign was fetched') }, io);
+      const [document] = plan.subjects[0].documents;
+      if (broken) {
+        assert.equal(document, undefined);
+        assert.match(plan.problems[0], /provenance not signed, so not attached: .*403/);
+      } else {
+        assert.equal(document.signed, true);
+        assert.match(fs.readFileSync(document.file, 'utf8'), /timestampVerificationData/);
+      }
+    }
+  },
+
   'the signing step blanks the token the root action exports'() {
     const [, step] = fs.readFileSync(path.join(__dirname, 'attest/action.yml'), 'utf8').split('- name: Sign the documents');
     assert.match(step.split('- name:')[0], /ARTIFY_TOKEN: ''/);
@@ -1589,7 +1697,7 @@ const cases = {
       const info = [];
       out.core.info = (line) => info.push(line);
       await withEnv({
-        RUNNER_TEMP: sandbox(), GITHUB_WORKSPACE: root, ATTEST_ECOSYSTEM: 'npm', ATTEST_TENANT: 'acme',
+        RUNNER_TEMP: sandbox(), GITHUB_WORKSPACE: root, ATTEST_ECOSYSTEM: 'npm', ATTEST_TENANT: 'acme', ATTEST_VISIBILITY: 'public',
         ATTEST_SBOM: 'false', ATTEST_VEX_FILES: 'good.json', ...env,
       }, () => planRun({ core: out.core }));
       return { ...out, info: info.filter((line) => line.includes('dry run')) };

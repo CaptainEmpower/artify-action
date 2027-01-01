@@ -18,6 +18,7 @@ const vex = require('./vex.js');
 const { readSboms } = require('./sbom-files.js');
 const { archives, assertCheckout, checkedOut } = require('./provenance.js');
 const { pypiSubject, pypiSboms } = require('./pypi.js');
+const { authorities, NOT_IN_SERVICE } = require('./sigchain.js');
 
 class ConfigError extends Error {}
 
@@ -354,6 +355,23 @@ function checkedDocument(file, workspace, input) {
   return full;
 }
 
+// Who signs: public Sigstore, or sigchain, which publishes nothing. A private
+// repository never gets the public one unless it asks for it by name, and one
+// whose visibility is not known counts as private.
+function signingInstance({ sigstoreInstance = '', visibility = '', sigchainCaUrl = '', sigchainTsaUrl = '' }) {
+  if (!['', 'sigchain', 'public'].includes(sigstoreInstance)) throw new ConfigError(`sigstore-instance must be 'sigchain' or 'public' (got '${sigstoreInstance}')`);
+  const name = sigstoreInstance || (visibility === 'public' ? 'public' : 'sigchain');
+  if (name === 'public') return { name, asked: sigstoreInstance === 'public' };
+  let at;
+  try {
+    at = authorities({ ca: sigchainCaUrl, tsa: sigchainTsaUrl });
+  } catch (err) {
+    throw new ConfigError(err.message);
+  }
+  if (!at) throw new ConfigError(NOT_IN_SERVICE);
+  return { name, authorities: at };
+}
+
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
 async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
   const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', lockfile = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', fromCheckout = 'false', onFailure } = inputs;
@@ -375,6 +393,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   if (readBack !== 'true' && readBack !== 'false') throw new ConfigError(`read-back must be 'true' or 'false' (got '${readBack}')`);
   if (fromCheckout !== 'true' && fromCheckout !== 'false') throw new ConfigError(`published-from-checkout must be 'true' or 'false' (got '${fromCheckout}')`);
   if (fromCheckout === 'true' && ecosystem !== 'cargo') throw new ConfigError('published-from-checkout is for cargo: only a crate records the commit it was packaged from');
+  const instance = wantsProvenance || signVex === 'true' ? signingInstance(inputs) : undefined;
   // SBOMs of versions already published: each says which one it is about.
   const sbomsOnly = sbomFiles.trim() !== '';
   if (sbomsOnly) {
@@ -498,8 +517,8 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   const planFile = path.join(work, 'plan.json');
   // The step that compares them has the token, so it runs no git.
   const head = fromCheckout === 'true' ? checkedOut(dir, work) : undefined;
-  writeJson(planFile, { subjects, problems, commit: head });
-  return { subjects, problems, planFile };
+  writeJson(planFile, { subjects, problems, commit: head, instance });
+  return { subjects, problems, planFile, instance };
 }
 
 // What a dry run says instead of attaching. Every problem fails it: nothing has
@@ -535,6 +554,10 @@ async function run({ core }) {
       signVex: e.ATTEST_SIGN_VEX || 'false',
       readBack: e.ATTEST_READ_BACK || 'false',
       fromCheckout: e.ATTEST_FROM_CHECKOUT || 'false',
+      sigstoreInstance: e.ATTEST_SIGSTORE_INSTANCE || '',
+      visibility: e.ATTEST_VISIBILITY || '',
+      sigchainCaUrl: e.ATTEST_SIGCHAIN_CA_URL || '',
+      sigchainTsaUrl: e.ATTEST_SIGCHAIN_TSA_URL || '',
       onFailure: e.ATTEST_ON_FAILURE || 'warn',
     }, {
       temp: e.RUNNER_TEMP,

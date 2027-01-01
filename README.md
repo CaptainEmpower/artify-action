@@ -449,9 +449,11 @@ npm and cargo only.
 | `sbom-files` | — | Attach SBOMs made elsewhere to versions already published (see below) |
 | `lockfile` | the project's only one | pypi only: the lockfile to generate the SBOM from. Needed for a requirements file |
 | `provenance-bundle` | — | Attach a Sigstore bundle (see below) |
-| `sign-provenance-files` | — | The published files: signs provenance for them, publicly and permanently, and attaches it (see below) |
+| `sign-provenance-files` | — | The published files: signs provenance for them and attaches it (see below) |
 | `vex-files` | — | Attach OpenVEX documents: one file or directory per line (see below) |
-| `sign-vex` | `false` | `true` signs the `vex-files`, publicly and permanently (see below) |
+| `sign-vex` | `false` | `true` signs the `vex-files` (see below) |
+| `sigstore-instance` | by visibility | `sigchain` or `public`: who signs (see [below](#who-signs-sigstore-instance)) |
+| `sigchain-ca-url`, `sigchain-tsa-url` | — | Sign with another sigchain instance than production's |
 | `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex`, `sign-provenance-files` and `published-from-checkout` only: where to look up the packages |
 | `read-back` | `false` | `true` also requires each document in the store's own list afterwards. The token needs `packages:read` too |
 | `dry-run` | `false` | `true` only checks: signs and attaches nothing, and needs no token (see below) |
@@ -525,12 +527,32 @@ are two ways to sign it; each needs `id-token: write`:
 
 | | `sign-provenance-files` | `provenance-bundle` |
 | --- | --- | --- |
-| Signs with | public Sigstore, in this step | GitHub, in `actions/attest-build-provenance` before it |
-| Private repository | works on every plan, and **publishes its name** | needs GitHub Enterprise Cloud, and stays private |
+| Signs with | sigchain or public Sigstore, in this step | GitHub, in `actions/attest-build-provenance` before it |
+| Private repository | with sigchain, which publishes nothing (not in service yet) | needs GitHub Enterprise Cloud, and stays private |
 
-#### Sign with public Sigstore
+#### Who signs: `sigstore-instance`
 
-> **This is public and permanent, also for a private repository.** What Sigstore
+| | `sigchain` | `public` |
+| --- | --- | --- |
+| Default for | private and internal repositories | public repositories |
+| Is | Artify's private Sigstore instance | [sigstore.dev](https://www.sigstore.dev) |
+| Publishes | nothing | the repository's name and more, **for good** (below) |
+| Signs for | repositories bound to an Artify tenant | anyone |
+
+- **sigchain is not in service yet.** Until it is, a private repository that asks for
+  a signature fails, in a dry run too. Attach the SBOM alone.
+- **A private repository never goes to public Sigstore by itself**, also not when
+  sigchain cannot be reached. Setting `sigstore-instance: public` is the only way.
+- A repository whose visibility is not known counts as private. Before it signs in
+  public, the step also checks what GitHub says in the job's own OIDC token.
+- sigchain gets two OIDC tokens, one for its certificate authority and one for its
+  timestamp authority. Neither
+  gets the statement: the second one gets a hash of its signature.
+- To sign with another instance of it, set `sigchain-ca-url` and `sigchain-tsa-url`.
+
+#### Sign the files you published
+
+> **With `sigstore-instance: public` this is public and permanent, also for a private repository.** What Sigstore
 > gets and publishes is the same as for [signed VEX documents](#sign-them-opt-in):
 > it publishes the repository's name, owner and visibility, the workflow, branch,
 > commit and run, the event, the runner's type, and the name of the job's
@@ -712,11 +734,11 @@ or provenance too: the SBOM is generated, and not attached.
 #### Sign them (opt-in)
 
 With `sign-vex: 'true'`, Artify shows the workflow that signed the document. The
-step signs with the job's GitHub identity through public
-[Sigstore](https://www.sigstore.dev), so there is no key to keep, and it also
-works in a private repository without GitHub Enterprise Cloud.
+step signs with the job's GitHub identity, so there is no key to keep.
+[`sigstore-instance`](#who-signs-sigstore-instance) says who signs: sigchain for a
+private repository, public Sigstore for a public one.
 
-> **This is public and permanent, also for a private repository.** Sigstore's
+> **With `sigstore-instance: public` this is public and permanent, also for a private repository.** Sigstore's
 > logs publish the certificate: the repository's name, owner and visibility, the
 > workflow, branch, commit and the run's URL, the event, the runner's type, and the
 > name of the job's deployment environment if it has one. The
