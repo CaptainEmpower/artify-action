@@ -74,13 +74,34 @@ inputs:
   sign-provenance-files:
     description: >-
       Sign build provenance (SLSA v1) of the files this job built and published,
-      through public Sigstore with its GitHub identity, and attach it: one .crate
+      with its GitHub identity, and attach it: one .crate
       or .tgz file, or directory of them such as target/package, per line,
       relative to the workspace. npm and cargo only. Works in a private repository without GitHub
-      Enterprise Cloud. PERMANENT AND PUBLIC, also for a private repository: see
-      sign-vex for what Sigstore publishes. One signature covers every package of
+      Enterprise Cloud. sigstore-instance says who signs, and what becomes
+      public. One signature covers every package of
       the step. The checkout must be at the run's own commit. Not with provenance-bundle. Needs `permissions: id-token: write`.
       Empty signs none.
+    required: false
+    default: ''
+  sigstore-instance:
+    description: >-
+      Who signs, for sign-provenance-files and sign-vex. Empty (default):
+      'sigchain' for a private or internal repository, 'public' for a public one.
+      'sigchain' is Artify's private Sigstore instance and publishes nothing; it
+      is not in service yet, so signing with it fails. 'public' is sigstore.dev.
+      It is PERMANENT AND PUBLIC, also when a private repository asks for it: the
+      repository's name, owner and visibility, the workflow, branch, commit and
+      run, the event, the runner's type, and the deployment environment's name if
+      the job has one. The packages' names and VEX documents are sent to it too;
+      it publishes only their hashes. See the README.
+    required: false
+    default: ''
+  sigchain-ca-url:
+    description: "sigchain's certificate authority, to sign with another instance than production's. With sigchain-tsa-url."
+    required: false
+    default: ''
+  sigchain-tsa-url:
+    description: "sigchain's timestamp authority. With sigchain-ca-url."
     required: false
     default: ''
   vex-files:
@@ -94,13 +115,9 @@ inputs:
     default: ''
   sign-vex:
     description: >-
-      'true': sign the vex-files through public Sigstore with this job's GitHub
-      identity, so Artify names this workflow as their signer. PERMANENT AND
-      PUBLIC, also for a private repository: the repository's name, owner and
-      visibility, the workflow, branch, commit and run, the event, the runner's
-      type, and the deployment environment's name if the job has one. The documents and the
-      packages' names are sent to Sigstore too, which publishes only their
-      hashes; see the README. 'false' (default): attach them unsigned. Needs
+      'true': sign the vex-files with this job's GitHub identity, so Artify names
+      this workflow as their signer. sigstore-instance says who signs, and what
+      becomes public. 'false' (default): attach them unsigned. Needs
       `permissions: id-token: write`.
     required: false
     default: 'false'
@@ -174,6 +191,10 @@ runs:
         ATTEST_READ_BACK: ${{ inputs.read-back }}
         ATTEST_DRY_RUN: ${{ inputs.dry-run }}
         ATTEST_FROM_CHECKOUT: ${{ inputs.published-from-checkout }}
+        ATTEST_SIGSTORE_INSTANCE: ${{ inputs.sigstore-instance }}
+        ATTEST_VISIBILITY: ${{ github.event.repository.visibility }}
+        ATTEST_SIGCHAIN_CA_URL: ${{ inputs.sigchain-ca-url }}
+        ATTEST_SIGCHAIN_TSA_URL: ${{ inputs.sigchain-tsa-url }}
         ATTEST_ON_FAILURE: ${{ inputs.on-failure }}
       with:
         script: |
@@ -212,7 +233,7 @@ runs:
           const { runPrepare } = require(require('path').join(process.env.ACTION_PATH, 'sign.js'));
           await runPrepare({ core });
 
-    # Runs cosign, with the job's OIDC identity. Not with the token: the root
+    # Has the job's OIDC identity, and runs cosign for public Sigstore. Not with the token: the root
     # action exports it to the whole job, so it is blanked here.
     - name: Sign the documents
       if: ${{ (inputs.sign-vex == 'true' || inputs.sign-provenance-files != '') && inputs.dry-run != 'true' }}

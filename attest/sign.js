@@ -1,15 +1,17 @@
 // Signs OpenVEX documents (`sign-vex: true`) and build provenance
-// (`sign-provenance-files`) through public Sigstore, between planning and
-// attaching. Two steps, so that cosign is not handed the token:
+// (`sign-provenance-files`), between planning and attaching: through sigchain
+// for a private repository, which publishes nothing, and through public Sigstore
+// for a public one. Two steps, so that cosign is not handed the token:
 //
 //   prepare  has the token, runs no program. Looks up what each document is
 //            about and writes one in-toto statement per document, and one for
 //            the provenance of all packages.
-//   sign     has the job's OIDC identity and not the token. Runs cosign.
+//   sign     has the job's OIDC identity and not the token. Runs cosign, for
+//            public Sigstore only.
 //
 // That is not a sandbox: cosign runs as the same user, as the generators do.
 //
-// A signature is public for good, so it is made last and as seldom as possible:
+// A public signature is there for good, so it is made last and as seldom as possible:
 // not before every version the document names is known to take it from this
 // token, once however many versions those are, and not again for a version that
 // already has it: a VEX document verified or not, provenance only if verified.
@@ -27,6 +29,7 @@ const { request } = require('./request.js');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const { cleanEnv } = require('./sbom.js');
 const provenance = require('./provenance.js');
+const sigchain = require('./sigchain.js');
 const { storeUrl, serverMessage, secureUrl, HINTS, NO_TOKEN } = require('./attach.js');
 
 const STATEMENT = 'https://in-toto.io/Statement/v1';
@@ -228,9 +231,30 @@ function cosignEnv(home, env = process.env) {
   return out;
 }
 
-async function sign(plan, { work, env = process.env, fetchTool = pinnedTool }, io) {
+// Through sigchain. It is never replaced by the public instance when it fails.
+async function signPrivately(plan, { env, idToken }, io) {
+  for (const [file, uses] of toSign(plan)) {
+    const { kind, statement } = uses[0].document;
+    try {
+      if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) throw new Error(NO_IDENTITY);
+      const bundle = `${statement}.sigstore`;
+      fs.writeFileSync(bundle, JSON.stringify(await sigchain.signStatement(fs.readFileSync(statement), plan.instance.authorities, idToken, io)));
+      for (const { document } of uses) Object.assign(document, { sign: undefined, signed: true, file: bundle });
+    } catch (err) {
+      drop(plan, file, `${kind} not signed, so not attached: ${err.message}`);
+    }
+  }
+}
+
+async function sign(plan, { work, env = process.env, fetchTool = pinnedTool, idToken }, io) {
   const files = [...toSign(plan)];
   if (files.length === 0) return;
+  // The plan names the instance. Without a name nothing may become public.
+  if (plan.instance?.name === 'sigchain') {
+    await signPrivately(plan, { env, idToken }, io);
+    return;
+  }
+  if (plan.instance?.name !== 'public') throw new Error('the plan does not say which Sigstore instance signs');
   const home = fs.mkdtempSync(path.join(work, 'cosign-'));
   let cosign;
   let broken;
@@ -291,6 +315,13 @@ function signerRepository(claims, env = process.env) {
   return repository;
 }
 
+// GitHub's own word on the repository, in the token it signed, before anything
+// about it is made public.
+function assertPublic(instance, claims) {
+  if (instance?.name !== 'public' || instance.asked || !claims || claims.repository_visibility === 'public') return;
+  throw new Error(`public Sigstore would publish this repository's name, and GitHub says it is ${claims.repository_visibility ?? 'of unknown visibility'}`);
+}
+
 async function runPrepare({ core }) {
   const e = process.env;
   const token = e.ATTEST_TOKEN || e.ARTIFY_TOKEN;
@@ -305,6 +336,7 @@ async function runPrepare({ core }) {
     try {
       claims = await jobClaims(core);
       signer = signerRepository(claims);
+      assertPublic(plan.instance, claims);
     } catch (err) {
       // Not a mistake in the inputs: report it as on-failure says, and let the rest be attached.
       for (const [file, [{ document }]] of toSign(plan)) drop(plan, file, `${document.kind} not signed, so not attached: ${err.message}`);
@@ -318,7 +350,7 @@ async function runPrepare({ core }) {
 }
 
 async function runSign({ core }) {
-  await rewritePlan(core, (plan, work, io) => sign(plan, { work }, io));
+  await rewritePlan(core, (plan, work, io) => sign(plan, { work, idToken: (audience) => core.getIDToken(audience) }, io));
 }
 
-module.exports = { registryUrl, prepare, sign, runPrepare, runSign, indexPath, jobClaims, signerRepository, SIGNING_CONFIG };
+module.exports = { registryUrl, prepare, sign, runPrepare, runSign, assertPublic, indexPath, jobClaims, signerRepository, SIGNING_CONFIG };
