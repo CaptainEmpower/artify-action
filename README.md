@@ -388,21 +388,26 @@ For a cargo workspace, name the crates you published. One step covers them all:
       packages: acme-core acme-cli
 ```
 
-A workflow that skips versions already in the registry does not have to work out
-which ones it has just published. Name every crate it may publish, and set
-`published-from-checkout`:
+That reads this checkout's `Cargo.lock`, so it has to run right after the publish.
+For a workflow that skips versions already in the registry, or a repository that
+commits no `Cargo.lock`, set `from-published-crate`:
 
 ```yaml
-      packages: acme-core acme-cli
-      published-from-checkout: 'true'   # the token needs packages:read as well
+      packages: acme-core acme-cli      # every crate the workflow may publish
+      from-published-crate: 'true'      # the token needs packages:read as well
 ```
 
-cargo records in each crate the commit it was packaged from. The step attaches
-only to versions whose commit is the one checked out, and skips the others: this
-checkout's `Cargo.lock` may not be theirs. After a failed attach, running the
-workflow again on the same commit repairs it. A crate published with
-`--allow-dirty` counts too, when its commit is that one. One that is yanked, or not in the
-registry, is skipped with a warning.
+The step then downloads each crate from the registry, checks it against the
+index, and generates the SBOM from the `Cargo.lock` the crate was published with.
+Run the workflow again to attach what is missing, also from a later commit, as
+long as the crate still has that version there: names and versions come from the
+checkout. The same crate gives the same SBOM, so nothing is attached twice. A
+crate that is yanked, or whose version is not in the registry, is skipped with a
+warning. One that was published without a `Cargo.lock` (a library packaged by
+cargo before 1.84, or with `--exclude-lockfile`) is a failure: nothing records
+its versions. Let the step run after a failed publish too
+(`if: ${{ !cancelled() }}`), and the crates uploaded before the failure get
+theirs.
 
 For npm and Python, one step covers one package: point `working-directory` at it,
 and use one step per package in a monorepo.
@@ -443,7 +448,7 @@ npm and cargo only.
 | `token` | `ARTIFY_TOKEN` | Credential with `packages:write` or `attestations:write` |
 | `working-directory` | `.` | Directory of the published `package.json`, `Cargo.toml` or `pyproject.toml` |
 | `packages` | the crate in `working-directory`, or the only publishable one | cargo only: published crates, separated by spaces, commas or newlines |
-| `published-from-checkout` | `false` | cargo only: `true` skips the versions that were published from another commit than the one checked out |
+| `from-published-crate` | `false` | cargo only: `true` generates each SBOM from the crate in the registry, with the `Cargo.lock` it was published with, and skips versions that are not there |
 | `sbom` | `true` | `false` attaches no SBOM |
 | `sbom-file` | — | Attach your own CycloneDX 1.5/1.6 or SPDX 2.3/3.0 JSON instead of generating one |
 | `sbom-files` | — | Attach SBOMs made elsewhere to versions already published (see below) |
@@ -454,7 +459,7 @@ npm and cargo only.
 | `sign-vex` | `false` | `true` signs the `vex-files` (see below) |
 | `sigstore-instance` | by visibility | `sigchain` or `public`: who signs (see [below](#who-signs-sigstore-instance)) |
 | `sigchain-ca-url`, `sigchain-tsa-url` | — | Sign with another sigchain instance than production's |
-| `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex`, `sign-provenance-files` and `published-from-checkout` only: where to look up the packages |
+| `registry-url` | `https://<ecosystem>.artify.monster/t/<tenant>` | `sign-vex`, `sign-provenance-files` and `from-published-crate` only: where to look up the packages |
 | `read-back` | `false` | `true` also requires each document in the store's own list afterwards. The token needs `packages:read` too |
 | `dry-run` | `false` | `true` only checks: signs and attaches nothing, and needs no token (see below) |
 | `on-failure` | `warn` | `fail` fails the step when something is not attached |

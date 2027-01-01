@@ -15,8 +15,9 @@ const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const vex = require('./vex.js');
+const { unpack } = require('./crate.js');
 const { readSboms } = require('./sbom-files.js');
-const { archives, assertCheckout, checkedOut } = require('./provenance.js');
+const { archives, assertCheckout } = require('./provenance.js');
 const { pypiSubject, pypiSboms } = require('./pypi.js');
 const { authorities, NOT_IN_SERVICE } = require('./sigchain.js');
 
@@ -220,6 +221,8 @@ async function npmSboms([subject], ctx) {
 
 // ---------------------------------------------------------------------- cargo
 
+const needsOthers = (p) => p.dependencies.some((d) => d.kind !== 'dev' && !d.optional);
+
 function cargoSubjects(dir, wanted, env) {
   const manifest = path.join(dir, 'Cargo.toml');
   if (!fs.existsSync(manifest)) throw new ConfigError(`no Cargo.toml in ${dir}; set working-directory to the crate or workspace you published`);
@@ -230,7 +233,7 @@ function cargoSubjects(dir, wanted, env) {
     dir: path.dirname(p.manifest_path),
     manifest: p.manifest_path,
     publishable: !(Array.isArray(p.publish) && p.publish.length === 0),
-    hasDependencies: p.dependencies.some((d) => d.kind !== 'dev' && !d.optional),
+    hasDependencies: needsOthers(p),
     root: metadata.workspace_root,
   }));
   if (wanted.length > 0) {
@@ -273,11 +276,15 @@ function cargoEnv(home, env = process.env) {
   };
 }
 
-async function cargoSboms(subjects, { work, env, io, log, fetchTool }) {
+// `configured` is where cargo runs, for the .cargo/config.toml and toolchain
+// it finds from there. `published`: what is in `root` is a published crate, so
+// its own lockfile and manifest decide, and nothing may be resolved again.
+async function cargoSboms(subjects, { work, env, io, log, fetchTool, configured = subjects[0].root, published = false }) {
   const { root } = subjects[0];
   const manifest = path.join(root, 'Cargo.toml');
   const lockfile = path.join(root, 'Cargo.lock');
   const hadLock = fs.existsSync(lockfile);
+  if (published && !hadLock) throw new Error('it was published without a Cargo.lock, so which versions it was built with is not recorded; make the SBOM yourself and pass it as sbom-file');
   const output = `artify-sbom-${randomUUID()}`;
   let written = [];
   try {
@@ -285,14 +292,16 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool }) {
     // (crates for other platforms, mostly): it has just published with them.
     // The generator then works offline, without them.
     try {
-      exec('cargo', ['fetch', ...(hadLock ? ['--locked'] : []), '--manifest-path', manifest], { cwd: root, env: process.env });
+      exec('cargo', ['fetch', ...(hadLock ? ['--locked'] : []), '--manifest-path', manifest], { cwd: configured, env: process.env });
     } catch (err) {
+      if (published) throw err;
       log(`artify-attest: ${err.message}; generating the SBOM from the crates already downloaded`);
     }
-    const members = JSON.parse(exec('cargo', ['metadata', '--no-deps', '--format-version=1', '--manifest-path', manifest], { cwd: root, env })).packages;
+    const members = JSON.parse(exec('cargo', ['metadata', '--no-deps', '--format-version=1', '--manifest-path', manifest], { cwd: configured, env })).packages;
+    if (published) subjects[0].hasDependencies = needsOthers(members[0]);
     written = members.map((p) => path.join(path.dirname(p.manifest_path), `${output}.json`));
     const cli = await fetchTool('cargo-cyclonedx', work, env, io);
-    exec(cli, ['cyclonedx', '--manifest-path', manifest, '--format', 'json', '--spec-version', '1.6', '--target', 'all', '--override-filename', output], { cwd: root, env });
+    exec(cli, ['cyclonedx', '--manifest-path', manifest, '--format', 'json', '--spec-version', '1.6', '--target', 'all', '--override-filename', output], { cwd: configured, env });
     return subjects.map((s) => {
       // Component ids carry the checkout's absolute path; make them relative.
       const text = fs.readFileSync(path.join(s.dir, `${output}.json`), 'utf8');
@@ -300,12 +309,43 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool }) {
       const bom = JSON.parse(text.replaceAll(prefix, 'file://'));
       const { name, version } = bom.metadata?.component ?? {};
       if (name !== s.name || version !== s.version) throw new Error(`the SBOM of ${s.name}@${s.version} says it is about ${name}@${version}`);
+      // A published crate depends on registries only: the configuration cargo found put a directory in their place.
+      const local = published && bom.components?.find((c) => c['bom-ref']?.startsWith('path+file:'));
+      if (local) throw new Error(`cargo took ${local.name} from a directory, as \`paths\` or \`[patch]\` in .cargo/config.toml says, not from a registry`);
       return bom;
     });
   } finally {
     for (const file of written) fs.rmSync(file, { force: true });
     if (!hadLock) fs.rmSync(lockfile, { force: true });
   }
+}
+
+// The second half of from-published-crate (see published.js).
+async function generatePublished(plan, { work, io, log = () => {}, fetchTool = pinnedTool }) {
+  const env = cargoEnv(path.join(work, 'published-home'));
+  const kept = [];
+  for (const { published, configured, ...subject } of plan.subjects) {
+    const { name, version } = subject;
+    try {
+      const root = unpack(fs.readFileSync(path.join(published, 'crate')), published, `${name}-${version}`);
+      const crate = { name, version, dir: root, root };
+      const [bom] = await cargoSboms([crate], { work, env, io, log, fetchTool, configured, published: true });
+      const file = path.join(published, 'sbom.cdx.json');
+      // No time in it: the same crate gives the same bytes, whichever commit asks.
+      writeJson(file, settle(bom, crate));
+      log(`artify-attest: SBOM of ${name}@${version}, from the published crate, lists ${bom.components?.length ?? 0} component(s)`);
+      kept.push({ ...subject, documents: [{ kind: 'SBOM', file }] });
+    } catch (err) {
+      plan.problems.push(`nothing attached to ${name}@${version}: ${err.message}`);
+    } finally {
+      try {
+        fs.rmSync(path.join(published, `${name}-${version}`), { recursive: true, force: true });
+      } catch (err) {
+        log(`artify-attest: could not remove the unpacked ${name}@${version}: ${err.message}`);
+      }
+    }
+  }
+  plan.subjects = kept;
 }
 
 // ----------------------------------------------------------------------- pypi
@@ -374,7 +414,7 @@ function signingInstance({ sigstoreInstance = '', visibility = '', sigchainCaUrl
 
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
 async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
-  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', lockfile = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', fromCheckout = 'false', onFailure } = inputs;
+  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', lockfile = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', fromPublished = 'false', dryRun = false, onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
       ? "this action attests npm, cargo and pypi packages; attach to an agent package with `artify-cli attestation attach`"
@@ -391,8 +431,8 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   if (signVex !== 'true' && signVex !== 'false') throw new ConfigError(`sign-vex must be 'true' or 'false' (got '${signVex}')`);
   if (signVex === 'true' && !wantsVex) throw new ConfigError("sign-vex is 'true', but vex-files is empty");
   if (readBack !== 'true' && readBack !== 'false') throw new ConfigError(`read-back must be 'true' or 'false' (got '${readBack}')`);
-  if (fromCheckout !== 'true' && fromCheckout !== 'false') throw new ConfigError(`published-from-checkout must be 'true' or 'false' (got '${fromCheckout}')`);
-  if (fromCheckout === 'true' && ecosystem !== 'cargo') throw new ConfigError('published-from-checkout is for cargo: only a crate records the commit it was packaged from');
+  if (fromPublished !== 'true' && fromPublished !== 'false') throw new ConfigError(`from-published-crate must be 'true' or 'false' (got '${fromPublished}')`);
+  if (fromPublished === 'true' && ecosystem !== 'cargo') throw new ConfigError('from-published-crate is for cargo: only a crate carries the lockfile it was published with');
   const instance = wantsProvenance || signVex === 'true' ? signingInstance(inputs) : undefined;
   // SBOMs of versions already published: each says which one it is about.
   const sbomsOnly = sbomFiles.trim() !== '';
@@ -420,8 +460,10 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   if (vexOnly && wanted.length > 0) {
     throw new ConfigError('vex-files alone go to every version the documents name; remove packages');
   }
-  if (fromCheckout === 'true' && (sbomsOnly || vexOnly)) {
-    throw new ConfigError('published-from-checkout is about the crates of this checkout, not about versions that documents name; remove it');
+  if (fromPublished === 'true') {
+    const other = Object.entries({ 'sbom: false': sbom === 'false', 'sbom-file': sbomFile, 'sbom-files': sbomsOnly, 'provenance-bundle': provenanceBundle, 'sign-provenance-files': wantsProvenance, 'vex-files': wantsVex })
+      .filter(([, set]) => set).map(([name]) => name);
+    if (other.length > 0) throw new ConfigError(`from-published-crate attaches SBOMs only, and generates them; move ${other.join(', ')} to a step of its own`);
   }
   if (sbomFile && wanted.length > 1) throw new ConfigError('sbom-file describes one crate; use one step per crate');
 
@@ -455,6 +497,9 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
     await attempt('no SBOM', () => {
       subjects[0].documents.push({ kind: 'SBOM', file: checkedDocument(sbomFile, realWorkspace, 'sbom-file') });
     });
+  } else if (fromPublished === 'true' && !dryRun) {
+    // published.js fills these in, with the token this step is not given.
+    for (const s of subjects) s.configured = dir;
   } else if (sbom === 'true') {
     await attempt('no SBOM was generated', async () => {
       const boms = await GENERATE[ecosystem](found, { work, env, io, log, warn, fetchTool, exec, lockfile, workspace: realWorkspace });
@@ -515,9 +560,7 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
     for (const s of subjects) for (const d of s.documents) if (d.vex) d.sign = true;
   }
   const planFile = path.join(work, 'plan.json');
-  // The step that compares them has the token, so it runs no git.
-  const head = fromCheckout === 'true' ? checkedOut(dir, work) : undefined;
-  writeJson(planFile, { subjects, problems, commit: head, instance });
+  writeJson(planFile, { subjects, problems, instance });
   return { subjects, problems, planFile, instance };
 }
 
@@ -533,7 +576,7 @@ function reportDryRun(core, { subjects, problems }) {
 }
 
 // The github-script entry point.
-async function run({ core }) {
+async function run({ core }, { fetchTool = pinnedTool } = {}) {
   const e = process.env;
   try {
     const dryRun = e.ATTEST_DRY_RUN || 'false';
@@ -553,7 +596,8 @@ async function run({ core }) {
       vexFiles: e.ATTEST_VEX_FILES || '',
       signVex: e.ATTEST_SIGN_VEX || 'false',
       readBack: e.ATTEST_READ_BACK || 'false',
-      fromCheckout: e.ATTEST_FROM_CHECKOUT || 'false',
+      fromPublished: e.ATTEST_FROM_PUBLISHED || 'false',
+      dryRun: dryRun === 'true',
       sigstoreInstance: e.ATTEST_SIGSTORE_INSTANCE || '',
       visibility: e.ATTEST_VISIBILITY || '',
       sigchainCaUrl: e.ATTEST_SIGCHAIN_CA_URL || '',
@@ -566,6 +610,7 @@ async function run({ core }) {
       io: { log: (line) => core.warning(line) },
       log: (line) => core.info(line),
       warn: (line) => core.warning(line),
+      fetchTool,
     });
     if (dryRun === 'true') reportDryRun(core, result);
     else core.setOutput('plan', result.planFile);
@@ -574,4 +619,4 @@ async function run({ core }) {
   }
 }
 
-module.exports = { run, plan, cleanEnv, cargoEnv, pnpmImporters, ConfigError };
+module.exports = { run, plan, generatePublished, cleanEnv, cargoEnv, pnpmImporters, ConfigError };

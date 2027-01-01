@@ -29,13 +29,18 @@ inputs:
       the workspace's only publishable crate.
     required: false
     default: ''
-  published-from-checkout:
+  from-published-crate:
     description: >-
-      cargo only. 'true': of these packages, attach only to versions that were
-      published from the commit that is checked out, and skip the others. Name
-      every crate the workflow may publish: a version it skipped as already
-      published stays as it is, and running it again repairs a failed attach.
-      The token needs packages:read as well. 'false' (default): attach to all.
+      cargo only. 'true': generate each SBOM from the crate the registry serves,
+      with the Cargo.lock it was published with, not from this checkout. Name
+      every crate the workflow may publish: one whose version is not in the
+      registry, or is yanked, is skipped with a warning, and running the
+      workflow again attaches what is still missing, as long as the checkout
+      has the same version. A crate published without a Cargo.lock is a failure.
+      The token needs packages:read as well. A dry run checks the checkout
+      instead. SBOMs only: not with sbom: false, sbom-file, sbom-files,
+      provenance-bundle, sign-provenance-files or vex-files. 'false' (default):
+      generate from the checkout.
     required: false
     default: 'false'
   sbom:
@@ -123,7 +128,7 @@ inputs:
     default: 'false'
   registry-url:
     description: >-
-      sign-vex, sign-provenance-files and published-from-checkout only: the registry that serves the packages, asked for their
+      sign-vex, sign-provenance-files and from-published-crate only: the registry that serves the packages, asked for their
       digests. Empty uses https://<ecosystem>.artify.monster/t/<tenant>.
     required: false
     default: ''
@@ -190,7 +195,7 @@ runs:
         ATTEST_SIGN_VEX: ${{ inputs.sign-vex }}
         ATTEST_READ_BACK: ${{ inputs.read-back }}
         ATTEST_DRY_RUN: ${{ inputs.dry-run }}
-        ATTEST_FROM_CHECKOUT: ${{ inputs.published-from-checkout }}
+        ATTEST_FROM_PUBLISHED: ${{ inputs.from-published-crate }}
         ATTEST_SIGSTORE_INSTANCE: ${{ inputs.sigstore-instance }}
         ATTEST_VISIBILITY: ${{ github.event.repository.visibility }}
         ATTEST_SIGCHAIN_CA_URL: ${{ inputs.sigchain-ca-url }}
@@ -201,9 +206,9 @@ runs:
           const { run } = require(require('path').join(process.env.ACTION_PATH, 'sbom.js'));
           await run({ core });
 
-    # Holds the token; runs no other program. Comes before anything is signed.
-    - name: Keep the versions published from this commit
-      if: ${{ inputs.published-from-checkout == 'true' && inputs.dry-run != 'true' }}
+    # Holds the token; runs no other program.
+    - name: Download the published crates
+      if: ${{ inputs.from-published-crate == 'true' && inputs.dry-run != 'true' }}
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
       env:
         ACTION_PATH: ${{ steps.path.outputs.action_path }}
@@ -213,8 +218,21 @@ runs:
         ATTEST_REGISTRY_URL: ${{ inputs.registry-url }}
       with:
         script: |
-          const { run } = require(require('path').join(process.env.ACTION_PATH, 'from-checkout.js'));
+          const { run } = require(require('path').join(process.env.ACTION_PATH, 'published.js'));
           await run({ core });
+
+    # Is not given the token, like the first generator; blanked because the root action exports it.
+    - name: Generate the SBOMs of the published crates
+      if: ${{ inputs.from-published-crate == 'true' && inputs.dry-run != 'true' }}
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+      env:
+        ACTION_PATH: ${{ steps.path.outputs.action_path }}
+        ATTEST_PLAN: ${{ steps.plan.outputs.plan }}
+        ARTIFY_TOKEN: ''
+      with:
+        script: |
+          const { runGenerate } = require(require('path').join(process.env.ACTION_PATH, 'published.js'));
+          await runGenerate({ core });
 
     # Holds the token; runs no other program. Writes what is to be signed.
     - name: Look up the versions to sign for
