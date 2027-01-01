@@ -72,9 +72,11 @@ function exec(file, args, options) {
 function npmSubject(dir) {
   const manifest = path.join(dir, 'package.json');
   if (!fs.existsSync(manifest)) throw new ConfigError(`no package.json in ${dir}; set working-directory to the package you published`);
-  const { name, version, dependencies = {} } = readJson(manifest);
+  const { name, version, dependencies = {}, ...rest } = readJson(manifest);
   if (!name || !version) throw new ConfigError(`${manifest} has no name or no version`);
-  return { name, version, dir, hasDependencies: Object.keys(dependencies).length > 0 };
+  const others = ['optionalDependencies', 'peerDependencies', 'bundleDependencies', 'bundledDependencies'];
+  const needsNothing = [dependencies, ...others.map((field) => rest[field] ?? {})].every((d) => d !== true && Object.keys(d).length === 0);
+  return { name, version, dir, hasDependencies: Object.keys(dependencies).length > 0, needsNothing };
 }
 
 // The nearest directory, from the package up to the workspace, with a lockfile.
@@ -194,10 +196,25 @@ async function pnpmLockSbom(subject, lock, { work, env, io, fetchTool }) {
   ], { cwd: copy, env }));
 }
 
+// A package that declares no dependency of any kind: the whole SBOM is the package.
+function bareSbom({ name, version }) {
+  const purl = `pkg:npm/${name.replace('@', '%40')}@${version}`;
+  return {
+    bomFormat: 'CycloneDX', specVersion: '1.6', version: 1,
+    metadata: { component: { type: 'library', 'bom-ref': purl, name, version, purl } },
+    components: [], dependencies: [{ ref: purl }],
+  };
+}
+
 async function npmSboms([subject], ctx) {
-  const lock = findLockfile(subject.dir, ctx.workspace);
-  const bom = await (lock.manager === 'npm' ? npmLockSbom : pnpmLockSbom)(subject, lock, ctx);
-  return [bom];
+  try {
+    const lock = findLockfile(subject.dir, ctx.workspace);
+    return [await (lock.manager === 'npm' ? npmLockSbom : pnpmLockSbom)(subject, lock, ctx)];
+  } catch (err) {
+    if (!subject.needsNothing) throw err;
+    ctx.log(`artify-attest: ${err.message}. The package declares no dependencies, so its SBOM needs no lockfile`);
+    return [bareSbom(subject)];
+  }
 }
 
 // ---------------------------------------------------------------------- cargo

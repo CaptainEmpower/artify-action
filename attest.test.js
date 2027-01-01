@@ -1536,6 +1536,21 @@ const cases = {
     await assert.rejects(planned(root, { ecosystem: 'cargo', fromCheckout: 'yes' }), /must be 'true' or 'false'/);
     await assert.rejects(planned(root, { ...VEX_ONLY, ecosystem: 'cargo', fromCheckout: 'true' }), /not about versions that documents name/);
   },
+  async 'an npm package without any dependency needs no lockfile, and one with a dependency does'() {
+    const of = async (extra, lock = {}) => planned(write(sandbox(), { 'package.json': { name: '@acme/data', version: '0.1.0', devDependencies: { x: '1' }, ...extra }, ...lock }), {}, { log() {} });
+    for (const lock of [{}, { 'pnpm-lock.yaml': "lockfileVersion: '9.0'\nimporters:\n  other: {}\n" }]) {
+      const r = await of({}, lock);
+      assert.deepEqual(r.problems, []);
+      const bom = r.document();
+      assert.deepEqual([bom.metadata.component.purl, bom.components], ['pkg:npm/%40acme/data@0.1.0', []]);
+      assert.equal('serialNumber' in bom, false);
+    }
+    for (const extra of [{ dependencies: { ms: '1' } }, { peerDependencies: { ms: '1' } }, { optionalDependencies: { ms: '1' } }, { bundleDependencies: ['ms'] }, { bundledDependencies: true }]) {
+      const r = await of(extra);
+      assert.match(r.problems[0], /no npm or pnpm lockfile/);
+      assert.deepEqual(r.subjects[0].documents, []);
+    }
+  },
   'the signing step blanks the token the root action exports'() {
     const [, step] = fs.readFileSync(path.join(__dirname, 'attest/action.yml'), 'utf8').split('- name: Sign the documents');
     assert.match(step.split('- name:')[0], /ARTIFY_TOKEN: ''/);

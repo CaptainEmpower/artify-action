@@ -484,6 +484,8 @@ A Python lockfile that is behind `pyproject.toml` fails the SBOM: when it lacks 
 required package, or has it at a version that the range there does not allow. For
 a requirement with a marker (`; sys_platform == "win32"`) the step only warns.
 
+An npm package that declares no dependencies of any kind needs no lockfile.
+
 For yarn, bun, Windows runners with pnpm, cargo or uv, or a package built in a
 directory the lockfile does not know (`dist/`), pass `sbom-file`.
 
