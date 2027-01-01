@@ -19,6 +19,7 @@ const { pypiSubject } = require('./attest/pypi.js');
 const { normalizeVersion } = require('./attest/pypi-names.js');
 const { installed } = require('./attest/python-locks.js');
 const { satisfies, poetrySatisfies } = require('./attest/pypi-ranges.js');
+const { keepFromCheckout, fileIn } = require('./attest/from-checkout.js');
 const { prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
 const SECRET = 'publish-token-1f9c';
@@ -1481,6 +1482,75 @@ const cases = {
     ]) await assert.rejects(planned(root, inputs), (err) => err instanceof ConfigError && reason.test(err.message));
   },
 
+  async 'published-from-checkout keeps only the versions packaged from the commit that is checked out'() {
+    const root = sandbox();
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=x', '-c', 'user.email=x@x', ...args], { cwd: root, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'x');
+    const head = git('rev-parse', 'HEAD');
+    // Made by tar itself, with a file before the one wanted.
+    const crate = (name, info) => {
+      const dir = write(sandbox(), { [`${name}-0.1.0/A.rs`]: 'x'.repeat(700), ...(info && { [`${name}-0.1.0/.cargo_vcs_info.json`]: info }) });
+      return execFileSync('tar', ['-czf', '-', '--format=ustar', `${name}-0.1.0/A.rs`, ...(info ? [`${name}-0.1.0/.cargo_vcs_info.json`] : [])], { cwd: dir });
+    };
+    const crates = {
+      mine: crate('mine', { git: { sha1: head } }),
+      dirty: crate('dirty', { git: { sha1: head, dirty: true } }),
+      older: crate('older', { git: { sha1: 'b'.repeat(40) } }),
+      silent: crate('silent'),
+      swapped: crate('swapped', { git: { sha1: head } }),
+      yanked: crate('yanked', { git: { sha1: head } }),
+    };
+    const seen = [];
+    const fetch = async (url, init) => {
+      const { pathname } = new URL(url);
+      seen.push([init.headers.authorization, init.redirect]);
+      const name = /^\/dl\/([^/]+)\/0\.1\.0\/download$/.exec(pathname)?.[1];
+      if (name) return new Response(crates[name]);
+      const entry = pathname.split('/').pop();
+      if (!crates[entry]) return new Response('', { status: 404 });
+      return new Response(JSON.stringify({ vers: '0.1.0', yanked: entry === 'yanked', cksum: entry === 'swapped' ? 'f'.repeat(64) : sha256(crates[entry]) }));
+    };
+    const plan = { commit: head, problems: [], subjects: [...Object.keys(crates), 'absent'].map((name) => ({ name, version: '0.1.0', documents: [] })) };
+    const info = [];
+    const warned = [];
+    await keepFromCheckout(plan, { base: 'https://registry', token: SECRET }, { fetch, sleep: async () => {}, info: (l) => info.push(l), log: (l) => warned.push(l) });
+    assert.deepEqual(plan.subjects.map((s) => s.name), ['mine', 'dirty']);
+    assert.equal(info.length, 2);
+    assert.match(info[0], /older@0\.1\.0 was published from b{40}, not/);
+    assert.match(info[1], /silent@0\.1\.0 was published from an unknown commit/);
+    assert.equal(plan.problems.length, 1);
+    assert.match(plan.problems[0], /swapped@0\.1\.0.*not the file the registry lists/);
+    assert.deepEqual(warned.map((l) => l.replace('artify-attest: ', '')), ['yanked@0.1.0 is yanked; skipped', 'absent@0.1.0 is not in the registry; skipped']);
+    assert.ok(seen.every(([token, redirect]) => token === SECRET && redirect === 'manual'));
+    assert.throws(() => fileIn(Buffer.alloc(1024, 'z'), 'x'), /not a tar archive/);
+
+    // The plan says which commit that is, and only when asked.
+    const { ws, cargoCrates, env } = fakeCargo(root, [{ name: 'acme-one', version: '0.1.0', dir: 'one' }]);
+    await withEnv(env, async () => {
+      const commitIn = async (inputs) => JSON.parse(fs.readFileSync((await planned(ws, { ecosystem: 'cargo', packages: 'acme-one', ...inputs }, { cargoCrates })).planFile, 'utf8')).commit;
+      assert.equal(await commitIn({ fromCheckout: 'true' }), head);
+      assert.equal(await commitIn({}), undefined);
+    });
+    await assert.rejects(planned(root, { fromCheckout: 'true' }), /published-from-checkout is for cargo/);
+    await assert.rejects(planned(root, { ecosystem: 'cargo', fromCheckout: 'yes' }), /must be 'true' or 'false'/);
+    await assert.rejects(planned(root, { ...VEX_ONLY, ecosystem: 'cargo', fromCheckout: 'true' }), /not about versions that documents name/);
+  },
+  async 'an npm package without any dependency needs no lockfile, and one with a dependency does'() {
+    const of = async (extra, lock = {}) => planned(write(sandbox(), { 'package.json': { name: '@acme/data', version: '0.1.0', devDependencies: { x: '1' }, ...extra }, ...lock }), {}, { log() {} });
+    for (const lock of [{}, { 'pnpm-lock.yaml': "lockfileVersion: '9.0'\nimporters:\n  other: {}\n" }]) {
+      const r = await of({}, lock);
+      assert.deepEqual(r.problems, []);
+      const bom = r.document();
+      assert.deepEqual([bom.metadata.component.purl, bom.components], ['pkg:npm/%40acme/data@0.1.0', []]);
+      assert.equal('serialNumber' in bom, false);
+    }
+    for (const extra of [{ dependencies: { ms: '1' } }, { peerDependencies: { ms: '1' } }, { optionalDependencies: { ms: '1' } }, { bundleDependencies: ['ms'] }, { bundledDependencies: true }]) {
+      const r = await of(extra);
+      assert.match(r.problems[0], /no npm or pnpm lockfile/);
+      assert.deepEqual(r.subjects[0].documents, []);
+    }
+  },
   'the signing step blanks the token the root action exports'() {
     const [, step] = fs.readFileSync(path.join(__dirname, 'attest/action.yml'), 'utf8').split('- name: Sign the documents');
     assert.match(step.split('- name:')[0], /ARTIFY_TOKEN: ''/);

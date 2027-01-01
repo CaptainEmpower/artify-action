@@ -16,7 +16,7 @@ const { execFileSync } = require('node:child_process');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const vex = require('./vex.js');
 const { readSboms } = require('./sbom-files.js');
-const { archives, assertCheckout } = require('./provenance.js');
+const { archives, assertCheckout, checkedOut } = require('./provenance.js');
 const { pypiSubject, pypiSboms } = require('./pypi.js');
 
 class ConfigError extends Error {}
@@ -72,9 +72,11 @@ function exec(file, args, options) {
 function npmSubject(dir) {
   const manifest = path.join(dir, 'package.json');
   if (!fs.existsSync(manifest)) throw new ConfigError(`no package.json in ${dir}; set working-directory to the package you published`);
-  const { name, version, dependencies = {} } = readJson(manifest);
+  const { name, version, dependencies = {}, ...rest } = readJson(manifest);
   if (!name || !version) throw new ConfigError(`${manifest} has no name or no version`);
-  return { name, version, dir, hasDependencies: Object.keys(dependencies).length > 0 };
+  const others = ['optionalDependencies', 'peerDependencies', 'bundleDependencies', 'bundledDependencies'];
+  const needsNothing = [dependencies, ...others.map((field) => rest[field] ?? {})].every((d) => d !== true && Object.keys(d).length === 0);
+  return { name, version, dir, hasDependencies: Object.keys(dependencies).length > 0, needsNothing };
 }
 
 // The nearest directory, from the package up to the workspace, with a lockfile.
@@ -194,10 +196,25 @@ async function pnpmLockSbom(subject, lock, { work, env, io, fetchTool }) {
   ], { cwd: copy, env }));
 }
 
+// A package that declares no dependency of any kind: the whole SBOM is the package.
+function bareSbom({ name, version }) {
+  const purl = `pkg:npm/${name.replace('@', '%40')}@${version}`;
+  return {
+    bomFormat: 'CycloneDX', specVersion: '1.6', version: 1,
+    metadata: { component: { type: 'library', 'bom-ref': purl, name, version, purl } },
+    components: [], dependencies: [{ ref: purl }],
+  };
+}
+
 async function npmSboms([subject], ctx) {
-  const lock = findLockfile(subject.dir, ctx.workspace);
-  const bom = await (lock.manager === 'npm' ? npmLockSbom : pnpmLockSbom)(subject, lock, ctx);
-  return [bom];
+  try {
+    const lock = findLockfile(subject.dir, ctx.workspace);
+    return [await (lock.manager === 'npm' ? npmLockSbom : pnpmLockSbom)(subject, lock, ctx)];
+  } catch (err) {
+    if (!subject.needsNothing) throw err;
+    ctx.log(`artify-attest: ${err.message}. The package declares no dependencies, so its SBOM needs no lockfile`);
+    return [bareSbom(subject)];
+  }
 }
 
 // ---------------------------------------------------------------------- cargo
@@ -339,7 +356,7 @@ function checkedDocument(file, workspace, input) {
 
 // Returns { subjects: [{ name, version, documents: [{ kind, file }] }], problems: [string] }.
 async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn = () => {}, fetchTool = pinnedTool }) {
-  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', lockfile = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', onFailure } = inputs;
+  const { ecosystem, tenant, workingDirectory, packages, sbom, sbomFile, sbomFiles = '', lockfile = '', provenanceBundle, signProvenanceFiles = '', vexFiles = '', signVex = 'false', readBack = 'false', fromCheckout = 'false', onFailure } = inputs;
   if (!SUPPORTED.has(ecosystem)) {
     throw new ConfigError(ecosystem === 'agent'
       ? "this action attests npm, cargo and pypi packages; attach to an agent package with `artify-cli attestation attach`"
@@ -356,6 +373,8 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   if (signVex !== 'true' && signVex !== 'false') throw new ConfigError(`sign-vex must be 'true' or 'false' (got '${signVex}')`);
   if (signVex === 'true' && !wantsVex) throw new ConfigError("sign-vex is 'true', but vex-files is empty");
   if (readBack !== 'true' && readBack !== 'false') throw new ConfigError(`read-back must be 'true' or 'false' (got '${readBack}')`);
+  if (fromCheckout !== 'true' && fromCheckout !== 'false') throw new ConfigError(`published-from-checkout must be 'true' or 'false' (got '${fromCheckout}')`);
+  if (fromCheckout === 'true' && ecosystem !== 'cargo') throw new ConfigError('published-from-checkout is for cargo: only a crate records the commit it was packaged from');
   // SBOMs of versions already published: each says which one it is about.
   const sbomsOnly = sbomFiles.trim() !== '';
   if (sbomsOnly) {
@@ -381,6 +400,9 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
   }
   if (vexOnly && wanted.length > 0) {
     throw new ConfigError('vex-files alone go to every version the documents name; remove packages');
+  }
+  if (fromCheckout === 'true' && (sbomsOnly || vexOnly)) {
+    throw new ConfigError('published-from-checkout is about the crates of this checkout, not about versions that documents name; remove it');
   }
   if (sbomFile && wanted.length > 1) throw new ConfigError('sbom-file describes one crate; use one step per crate');
 
@@ -474,7 +496,9 @@ async function plan(inputs, { temp, workspace, commit, io, log = () => {}, warn 
     for (const s of subjects) for (const d of s.documents) if (d.vex) d.sign = true;
   }
   const planFile = path.join(work, 'plan.json');
-  writeJson(planFile, { subjects, problems });
+  // The step that compares them has the token, so it runs no git.
+  const head = fromCheckout === 'true' ? checkedOut(dir, work) : undefined;
+  writeJson(planFile, { subjects, problems, commit: head });
   return { subjects, problems, planFile };
 }
 
@@ -510,6 +534,7 @@ async function run({ core }) {
       vexFiles: e.ATTEST_VEX_FILES || '',
       signVex: e.ATTEST_SIGN_VEX || 'false',
       readBack: e.ATTEST_READ_BACK || 'false',
+      fromCheckout: e.ATTEST_FROM_CHECKOUT || 'false',
       onFailure: e.ATTEST_ON_FAILURE || 'warn',
     }, {
       temp: e.RUNNER_TEMP,
