@@ -4,8 +4,10 @@
 // failed attach, from a later commit, or in a repository that commits no
 // Cargo.lock, where the checkout would resolve to other versions.
 //
-// Two steps, so that no program runs beside the token: run() has the token and
-// only downloads; runGenerate() has none and runs cargo and the generator.
+// Two steps, so that no program is given the action's token: run() has it and
+// only downloads; runGenerate() does not. There `cargo fetch` still has the
+// cargo credentials of the job, which it needs for private dependencies, and
+// the generator has none (see cargoSboms).
 'use strict';
 
 const fs = require('node:fs');

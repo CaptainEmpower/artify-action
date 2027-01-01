@@ -12,6 +12,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const { gzipSync } = require('node:zlib');
 const { createPublicKey, generateKeyPairSync, verify, X509Certificate } = require('node:crypto');
 const { run: planRun, plan, generatePublished, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
@@ -21,6 +22,7 @@ const { normalizeVersion } = require('./attest/pypi-names.js');
 const { installed } = require('./attest/python-locks.js');
 const { satisfies, poetrySatisfies } = require('./attest/pypi-ranges.js');
 const { downloadAll } = require('./attest/published.js');
+const { unpack } = require('./attest/crate.js');
 const { signStatement } = require('./attest/sigchain.js');
 const { assertPublic, prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
@@ -1562,6 +1564,38 @@ const cases = {
     await assert.rejects(planned(root, { fromPublished: 'true' }), /from-published-crate is for cargo/);
     await assert.rejects(planned(root, { ecosystem: 'cargo', fromPublished: 'yes' }), /must be 'true' or 'false'/);
     await assert.rejects(planned(root, { ...VEX_ONLY, ecosystem: 'cargo', fromPublished: 'true' }), /attaches SBOMs only.*sbom: false, vex-files/);
+  },
+  'a downloaded crate is unpacked as plain files only, inside its own directory and up to a size'() {
+    const entry = (name, { type = '0', data = '', link = '', magic = 'ustar  \0', prefix = '' } = {}) => {
+      const header = Buffer.alloc(512);
+      const body = Buffer.from(data);
+      for (const [text, at] of [[name, 0], ['0000644\0', 100], [`${body.length.toString(8).padStart(11, '0')}\0`, 124], ['        ', 148], [type, 156], [link, 157], [magic, 257], [prefix, 345]]) header.write(text, at, 'latin1');
+      header.write(`${header.reduce((sum, b) => sum + b, 0).toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+      return Buffer.concat([header, body, Buffer.alloc((512 - (body.length % 512)) % 512)]);
+    };
+    const open = (list, options) => {
+      const into = sandbox();
+      return unpack(gzipSync(Buffer.concat([...list, Buffer.alloc(1024)])), into, 'mine-0.1.0', options);
+    };
+    const long = `mine-0.1.0/${'d'.repeat(120)}/lib.rs`;
+    const root = open([
+      entry('mine-0.1.0/Cargo.toml', { data: 'x'.repeat(513) }), entry('././@LongLink', { type: 'L', data: `${long}\0` }), entry(long.slice(0, 100), { data: 'long' }),
+      entry('b.rs', { data: 'ustar', magic: 'ustar\x0000', prefix: 'mine-0.1.0/a' }), entry('mine-0.1.0/empty/', { type: '5' }),
+    ]);
+    assert.equal(fs.readFileSync(path.join(root, 'Cargo.toml'), 'utf8').length, 513);
+    assert.equal(fs.readFileSync(path.join(root, '..', long), 'utf8'), 'long');
+    assert.equal(fs.readFileSync(path.join(root, 'a/b.rs'), 'utf8'), 'ustar');
+    assert.ok(fs.statSync(path.join(root, 'empty')).isDirectory());
+    const lock = 'mine-0.1.0/Cargo.lock';
+    for (const type of ['1', '2', '3', '6', 'x', 'g', 'K']) assert.throws(() => open([entry(lock, { type, link: '/proc/self/environ' })]), /something that is no file \("mine-0\.1\.0\/Cargo\.lock"\)/, type);
+    assert.throws(() => open([entry('mine-0.1.0', { type: '2', link: '/' })]), /no file/);
+    for (const name of ['mine-0.1.0/../x', '../x', 'mine-0.1.0-b/x', 'x']) assert.throws(() => open([entry(name)]), /outside mine-0\.1\.0/, name);
+    assert.throws(() => open([entry(lock), entry(lock)]), /EEXIST/);
+    assert.throws(() => open([entry(lock, { data: 'x'.repeat(5000) })], { limit: 4000 }), /larger than 4000/);
+    assert.throws(() => open([entry(lock, { data: 'x'.repeat(5000) }).subarray(0, 1024)].concat(Buffer.alloc(0))), /cut short/);
+    const damaged = entry(lock);
+    damaged[0] = 77;
+    assert.throws(() => open([damaged]), /damaged/);
   },
   async 'an npm package without any dependency needs no lockfile, and one with a dependency does'() {
     const of = async (extra, lock = {}) => planned(write(sandbox(), { 'package.json': { name: '@acme/data', version: '0.1.0', devDependencies: { x: '1' }, ...extra }, ...lock }), {}, { log() {} });

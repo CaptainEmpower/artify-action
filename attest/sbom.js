@@ -15,6 +15,7 @@ const { randomUUID } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { fetchTool: pinnedTool } = require('./tools.js');
 const vex = require('./vex.js');
+const { unpack } = require('./crate.js');
 const { readSboms } = require('./sbom-files.js');
 const { archives, assertCheckout } = require('./provenance.js');
 const { pypiSubject, pypiSboms } = require('./pypi.js');
@@ -313,16 +314,14 @@ async function cargoSboms(subjects, { work, env, io, log, fetchTool, configured 
   }
 }
 
-// The second half of from-published-crate (see published.js): has no token.
+// The second half of from-published-crate (see published.js).
 async function generatePublished(plan, { work, io, log = () => {}, fetchTool = pinnedTool }) {
   const env = cargoEnv(path.join(work, 'published-home'));
   const kept = [];
   for (const { published, configured, hasDependencies, ...subject } of plan.subjects) {
     const { name, version } = subject;
     try {
-      // Relative names: GNU tar reads `C:\...` as a remote host.
-      exec('tar', ['-xzf', 'crate'], { cwd: published, env });
-      const root = fs.realpathSync(path.join(published, `${name}-${version}`));
+      const root = unpack(fs.readFileSync(path.join(published, 'crate')), published, `${name}-${version}`);
       const [bom] = await cargoSboms([{ name, version, dir: root, root }], { work, env, io, log, fetchTool, configured, published: true });
       const file = path.join(published, 'sbom.cdx.json');
       // No time in it: the same crate gives the same bytes, whichever commit asks.
@@ -331,6 +330,8 @@ async function generatePublished(plan, { work, io, log = () => {}, fetchTool = p
       kept.push({ ...subject, documents: [{ kind: 'SBOM', file }] });
     } catch (err) {
       plan.problems.push(`nothing attached to ${name}@${version}: ${err.message}`);
+    } finally {
+      fs.rmSync(path.join(published, `${name}-${version}`), { recursive: true, force: true });
     }
   }
   plan.subjects = kept;
