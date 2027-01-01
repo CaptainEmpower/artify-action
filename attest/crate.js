@@ -8,6 +8,8 @@ const path = require('node:path');
 const { gunzipSync } = require('node:zlib');
 
 const LIMIT = 512 * 1024 * 1024;
+const MOST = 100_000;
+const DEEPEST = 100;
 const BLOCK = 512;
 
 const textOf = (bytes) => {
@@ -46,20 +48,29 @@ function* entries(tar) {
 }
 
 // Writes the files of `crate` into `into`, and returns the directory they are
-// all in, which is always named <name>-<version>.
-function unpack(crate, into, top, { limit = LIMIT } = {}) {
+// all in, which is always named <name>-<version>. Files and directories are
+// counted too: each takes room, and a long name makes many of them from nothing.
+function unpack(crate, into, top, { limit = LIMIT, most = MOST } = {}) {
   const root = path.join(into, top);
   fs.mkdirSync(root);
+  let made = 0;
+  const makeDirectory = (dir) => {
+    const first = fs.mkdirSync(dir, { recursive: true });
+    if (first) made += 1 + path.relative(first, dir).split(path.sep).filter(Boolean).length;
+  };
   for (const { name, type, data } of entries(gunzipSync(crate, { maxOutputLength: limit }))) {
     if (type !== '0' && type !== '5') throw new Error(`its archive holds something that is no file (${JSON.stringify(name)})`);
     const to = path.join(into, name);
     if (to !== root && !to.startsWith(root + path.sep)) throw new Error(`its archive holds a file outside ${top} (${JSON.stringify(name)})`);
+    if (path.relative(into, to).split(path.sep).length > DEEPEST) throw new Error(`its archive holds a file more than ${DEEPEST} directories deep`);
     if (type === '5') {
-      fs.mkdirSync(to, { recursive: true });
-      continue;
+      makeDirectory(to);
+    } else {
+      makeDirectory(path.dirname(to));
+      fs.writeFileSync(to, data, { flag: 'wx' });
+      made += 1;
     }
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    fs.writeFileSync(to, data, { flag: 'wx' });
+    if (made > most) throw new Error(`its archive holds more than ${most} files and directories`);
   }
   return fs.realpathSync(root);
 }

@@ -338,7 +338,11 @@ async function generatePublished(plan, { work, io, log = () => {}, fetchTool = p
     } catch (err) {
       plan.problems.push(`nothing attached to ${name}@${version}: ${err.message}`);
     } finally {
-      fs.rmSync(path.join(published, `${name}-${version}`), { recursive: true, force: true });
+      try {
+        fs.rmSync(path.join(published, `${name}-${version}`), { recursive: true, force: true });
+      } catch (err) {
+        log(`artify-attest: could not remove the unpacked ${name}@${version}: ${err.message}`);
+      }
     }
   }
   plan.subjects = kept;

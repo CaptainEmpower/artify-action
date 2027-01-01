@@ -1610,6 +1610,11 @@ const cases = {
     assert.throws(() => open([entry(lock), entry(lock)]), /EEXIST/);
     assert.throws(() => open([entry(lock, { data: 'x'.repeat(5000) })], { limit: 4000 }), /larger than 4000/);
     assert.throws(() => open([entry(lock, { data: 'x'.repeat(5000) }).subarray(0, 1024)].concat(Buffer.alloc(0))), /cut short/);
+    const deep = (n) => [entry('L', { type: 'L', data: `mine-0.1.0${'/a'.repeat(n)}\0` }), entry('mine-0.1.0', { type: '5' })];
+    open(deep(99), { most: 99 });
+    assert.throws(() => open(deep(100)), /more than 100 directories deep/);
+    assert.throws(() => open(deep(99), { most: 98 }), /more than 98 files and directories/);
+    assert.throws(() => open(['a', 'b', 'c'].map((name) => entry(`mine-0.1.0/${name}`)), { most: 2 }), /more than 2 files/);
     const damaged = entry(lock);
     damaged[0] = 77;
     assert.throws(() => open([damaged]), /damaged/);
