@@ -12,7 +12,7 @@ const { createHash } = require('node:crypto');
 const { gunzipSync } = require('node:zlib');
 const { request } = require('./request.js');
 const { NO_TOKEN, HINTS, serverMessage } = require('./attach.js');
-const { REGISTRIES, registryUrl } = require('./sign.js');
+const { indexPath, registryUrl } = require('./sign.js');
 
 const MAX_CRATE = 512 * 1024 * 1024; // unpacked
 
@@ -30,16 +30,24 @@ function fileIn(tar, wanted) {
   return undefined;
 }
 
-// The commit cargo says it packaged the version from, or undefined when it says none.
-async function commitOf({ base, token, name, version }, io) {
-  const listed = await REGISTRIES.cargo({ base, token, name, version }, io);
-  if (!listed) throw new Error('the registry does not list it. Put this step after the publish step');
-  const url = `${base}/dl/${encodeURIComponent(name)}/${encodeURIComponent(version)}/download`;
-  const { status, body } = await request(url, { headers: { authorization: token }, redirect: 'manual' }, `artify-attest: download ${name}@${version}`, io);
-  if (status !== 200) throw new Error([`its download answered ${status}: ${serverMessage(body)}`, status === 401 ? HINTS[401] : undefined].filter(Boolean).join('. '));
-  if (createHash('sha256').update(body).digest('hex') !== listed.sha256) throw new Error('its download is not the file the registry lists');
-  const info = fileIn(gunzipSync(body, { maxOutputLength: MAX_CRATE }), `${name}-${version}/.cargo_vcs_info.json`);
-  return info && JSON.parse(info.toString('utf8')).git?.sha1;
+async function read(url, token, what, io, absent = []) {
+  const { status, body } = await request(url, { headers: { authorization: token }, redirect: 'manual' }, `artify-attest: ${what}`, io);
+  if (absent.includes(status)) return Buffer.alloc(0);
+  if (status !== 200) throw new Error([`${what} answered ${status}: ${serverMessage(body)}`, status === 401 ? HINTS[401] : undefined].filter(Boolean).join('. '));
+  return body;
+}
+
+// Where the published version comes from: { commit }, undefined when cargo
+// recorded none, or { absent: why } when nothing can be attached to it.
+async function originOf({ base, token, name, version }, io) {
+  const index = await read(`${base}/${indexPath(name)}`, token, `the registry's entry for ${name}`, io, [404]);
+  const entry = index.toString('utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((e) => e.vers === version);
+  if (!entry) return { absent: 'is not in the registry' };
+  if (entry.yanked) return { absent: 'is yanked' };
+  const crate = await read(`${base}/dl/${encodeURIComponent(name)}/${encodeURIComponent(version)}/download`, token, 'its download', io);
+  if (createHash('sha256').update(crate).digest('hex') !== entry.cksum) throw new Error('its download is not the file the registry lists');
+  const info = fileIn(gunzipSync(crate, { maxOutputLength: MAX_CRATE }), `${name}-${version}/.cargo_vcs_info.json`);
+  return { commit: info && JSON.parse(info.toString('utf8')).git?.sha1 };
 }
 
 async function keepFromCheckout(plan, { base, token }, { log = () => {}, ...io } = {}) {
@@ -47,8 +55,10 @@ async function keepFromCheckout(plan, { base, token }, { log = () => {}, ...io }
   for (const subject of plan.subjects) {
     const { name, version } = subject;
     try {
-      const commit = await commitOf({ base, token, name, version }, { log, ...io });
-      if (commit === plan.commit) kept.push(subject);
+      const { commit, absent } = await originOf({ base, token, name, version }, { log, ...io });
+      // The workflow may hold a crate back on purpose, so this is not a failure.
+      if (absent) log(`artify-attest: ${name}@${version} ${absent}; skipped`);
+      else if (commit === plan.commit) kept.push(subject);
       else io.info?.(`artify-attest: ${name}@${version} was published from ${commit ?? 'an unknown commit'}, not ${plan.commit}; skipped`);
     } catch (err) {
       plan.problems.push(`nothing attached to ${name}@${version}: cannot tell which commit it was published from: ${err.message}`);

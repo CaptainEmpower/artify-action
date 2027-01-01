@@ -401,7 +401,8 @@ cargo records in each crate the commit it was packaged from. The step attaches
 only to versions whose commit is the one checked out, and skips the others: this
 checkout's `Cargo.lock` may not be theirs. After a failed attach, running the
 workflow again on the same commit repairs it. A crate published with
-`--allow-dirty` counts too, when its commit is that one.
+`--allow-dirty` counts too, when its commit is that one. One that is yanked, or not in the
+registry, is skipped with a warning.
 
 For npm and Python, one step covers one package: point `working-directory` at it,
 and use one step per package in a monorepo.

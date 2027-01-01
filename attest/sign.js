@@ -321,4 +321,4 @@ async function runSign({ core }) {
   await rewritePlan(core, (plan, work, io) => sign(plan, { work }, io));
 }
 
-module.exports = { REGISTRIES, registryUrl, prepare, sign, runPrepare, runSign, indexPath, jobClaims, signerRepository, SIGNING_CONFIG };
+module.exports = { registryUrl, prepare, sign, runPrepare, runSign, indexPath, jobClaims, signerRepository, SIGNING_CONFIG };

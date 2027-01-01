@@ -1499,6 +1499,7 @@ const cases = {
       older: crate('older', { git: { sha1: 'b'.repeat(40) } }),
       silent: crate('silent'),
       swapped: crate('swapped', { git: { sha1: head } }),
+      yanked: crate('yanked', { git: { sha1: head } }),
     };
     const seen = [];
     const fetch = async (url, init) => {
@@ -1508,18 +1509,19 @@ const cases = {
       if (name) return new Response(crates[name]);
       const entry = pathname.split('/').pop();
       if (!crates[entry]) return new Response('', { status: 404 });
-      return new Response(JSON.stringify({ vers: '0.1.0', yanked: false, cksum: entry === 'swapped' ? 'f'.repeat(64) : sha256(crates[entry]) }));
+      return new Response(JSON.stringify({ vers: '0.1.0', yanked: entry === 'yanked', cksum: entry === 'swapped' ? 'f'.repeat(64) : sha256(crates[entry]) }));
     };
     const plan = { commit: head, problems: [], subjects: [...Object.keys(crates), 'absent'].map((name) => ({ name, version: '0.1.0', documents: [] })) };
     const info = [];
-    await keepFromCheckout(plan, { base: 'https://registry', token: SECRET }, { fetch, sleep: async () => {}, info: (l) => info.push(l) });
+    const warned = [];
+    await keepFromCheckout(plan, { base: 'https://registry', token: SECRET }, { fetch, sleep: async () => {}, info: (l) => info.push(l), log: (l) => warned.push(l) });
     assert.deepEqual(plan.subjects.map((s) => s.name), ['mine', 'dirty']);
     assert.equal(info.length, 2);
     assert.match(info[0], /older@0\.1\.0 was published from b{40}, not/);
     assert.match(info[1], /silent@0\.1\.0 was published from an unknown commit/);
-    assert.equal(plan.problems.length, 2);
+    assert.equal(plan.problems.length, 1);
     assert.match(plan.problems[0], /swapped@0\.1\.0.*not the file the registry lists/);
-    assert.match(plan.problems[1], /absent@0\.1\.0/);
+    assert.deepEqual(warned.map((l) => l.replace('artify-attest: ', '')), ['yanked@0.1.0 is yanked; skipped', 'absent@0.1.0 is not in the registry; skipped']);
     assert.ok(seen.every(([token, redirect]) => token === SECRET && redirect === 'manual'));
     assert.throws(() => fileIn(Buffer.alloc(1024, 'z'), 'x'), /not a tar archive/);
 
