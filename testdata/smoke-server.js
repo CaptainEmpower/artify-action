@@ -15,7 +15,8 @@
 // GET: the registry's entry for @acme/ui, and a store in which version 1.2.0
 // already has the VEX document of testdata/attest/vex, signed by a workflow of
 // this repository, so sign-vex has nothing to sign for it. Version 1.1.0, and
-// acme-py on pypi, have what was PUT. Not logged.
+// acme-py on pypi, have what was PUT. /cargo is a registry that serves the
+// acme_two crate the job packaged, and no other. Not logged.
 'use strict';
 const http = require('node:http');
 const fs = require('node:fs');
@@ -77,10 +78,23 @@ function attach(req, res, body) {
   answer(res, status, refusals[status] ?? { indexed: true }, status === 429 ? { 'retry-after': '1' } : {});
 }
 
+// A cargo registry with one crate in it: the one the job packaged beside the log.
+function crates(req, res) {
+  // cargo sends its token as it is.
+  if (req.headers.authorization !== 'smoke-token') return answer(res, 401, { error: 'unauthorized' });
+  const crate = path.join(path.dirname(log), 'packaged/package/acme_two-0.2.0.crate');
+  if (req.url === '/cargo/ac/me/acme_two') {
+    return answer(res, 200, { vers: '0.2.0', yanked: false, cksum: createHash('sha256').update(fs.readFileSync(crate)).digest('hex') });
+  }
+  if (req.url === '/cargo/dl/acme_two/0.2.0/download') return res.end(fs.readFileSync(crate));
+  return answer(res, 404, { error: 'not_found' });
+}
+
 const dist = { integrity: `sha512-${Buffer.alloc(64, 1).toString('base64')}` };
 const VERSION = '/t/acme/attestations/npm/%40acme%2Fui/1.2.0';
 const PYTHON = '/t/acme/attestations/pypi/acme-py/1.0.0b1';
 function lookUp(req, res) {
+  if (req.url.startsWith('/cargo/')) return crates(req, res);
   if (req.headers.authorization !== 'Bearer smoke-token') return answer(res, 401, { error: 'unauthorized' });
   if (req.url === '/t/acme/@acme%2Fui') {
     return answer(res, 200, { versions: { '1.1.0': { dist }, '1.2.0': { dist } } });

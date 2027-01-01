@@ -98,4 +98,4 @@ function predicateFrom(claims, server = 'https://github.com') {
   };
 }
 
-module.exports = { archives, assertCheckout, checkedOut, predicateFrom, PREDICATE_TYPE };
+module.exports = { archives, assertCheckout, predicateFrom, PREDICATE_TYPE };

@@ -13,14 +13,14 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { createPublicKey, generateKeyPairSync, verify, X509Certificate } = require('node:crypto');
-const { run: planRun, plan, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
+const { run: planRun, plan, generatePublished, cargoEnv, pnpmImporters, ConfigError } = require('./attest/sbom.js');
 const { run: attachRun, attachAll, storeUrl } = require('./attest/attach.js');
 const { fetchTool, TOOLS } = require('./attest/tools.js');
 const { pypiSubject } = require('./attest/pypi.js');
 const { normalizeVersion } = require('./attest/pypi-names.js');
 const { installed } = require('./attest/python-locks.js');
 const { satisfies, poetrySatisfies } = require('./attest/pypi-ranges.js');
-const { keepFromCheckout, fileIn } = require('./attest/from-checkout.js');
+const { downloadAll } = require('./attest/published.js');
 const { signStatement } = require('./attest/sigchain.js');
 const { assertPublic, prepare, sign, runPrepare, indexPath, jobClaims, signerRepository, SIGNING_CONFIG } = require('./attest/sign.js');
 
@@ -1497,25 +1497,16 @@ const cases = {
     ]) await assert.rejects(planned(root, inputs), (err) => err instanceof ConfigError && reason.test(err.message));
   },
 
-  async 'published-from-checkout keeps only the versions packaged from the commit that is checked out'() {
+  async 'from-published-crate generates from the published crate and its lockfile, and skips what is not there'() {
     const root = sandbox();
-    const git = (...args) => execFileSync('git', ['-c', 'user.name=x', '-c', 'user.email=x@x', ...args], { cwd: root, encoding: 'utf8' }).trim();
-    git('init', '-q');
-    git('commit', '-q', '--allow-empty', '-m', 'x');
-    const head = git('rev-parse', 'HEAD');
-    // Made by tar itself, with a file before the one wanted.
-    const crate = (name, info) => {
-      const dir = write(sandbox(), { [`${name}-0.1.0/A.rs`]: 'x'.repeat(700), ...(info && { [`${name}-0.1.0/.cargo_vcs_info.json`]: info }) });
-      return execFileSync('tar', ['-czf', '-', '--format=ustar', `${name}-0.1.0/A.rs`, ...(info ? [`${name}-0.1.0/.cargo_vcs_info.json`] : [])], { cwd: dir });
-    };
-    const crates = {
-      mine: crate('mine', { git: { sha1: head } }),
-      dirty: crate('dirty', { git: { sha1: head, dirty: true } }),
-      older: crate('older', { git: { sha1: 'b'.repeat(40) } }),
-      silent: crate('silent'),
-      swapped: crate('swapped', { git: { sha1: head } }),
-      yanked: crate('yanked', { git: { sha1: head } }),
-    };
+    const names = ['mine', 'bare', 'swapped', 'yanked', 'absent'];
+    const { ws, env } = fakeCargo(root, names.map((name) => ({ name, version: '0.1.0', dir: name })));
+    // The checkout's own lockfile, which must not be read.
+    fs.writeFileSync(path.join(ws, 'Cargo.lock'), 'checkout');
+    const crate = (name, lock = 'published') => execFileSync('tar', ['-czf', '-', `${name}-0.1.0`], {
+      cwd: write(sandbox(), { [`${name}-0.1.0/Cargo.toml`]: 'x', ...(lock && { [`${name}-0.1.0/Cargo.lock`]: lock }) }),
+    });
+    const crates = { mine: crate('mine'), bare: crate('bare', ''), swapped: crate('swapped'), yanked: crate('yanked') };
     const seen = [];
     const fetch = async (url, init) => {
       const { pathname } = new URL(url);
@@ -1526,30 +1517,51 @@ const cases = {
       if (!crates[entry]) return new Response('', { status: 404 });
       return new Response(JSON.stringify({ vers: '0.1.0', yanked: entry === 'yanked', cksum: entry === 'swapped' ? 'f'.repeat(64) : sha256(crates[entry]) }));
     };
-    const plan = { commit: head, problems: [], subjects: [...Object.keys(crates), 'absent'].map((name) => ({ name, version: '0.1.0', documents: [] })) };
-    const info = [];
-    const warned = [];
-    await keepFromCheckout(plan, { base: 'https://registry', token: SECRET }, { fetch, sleep: async () => {}, info: (l) => info.push(l), log: (l) => warned.push(l) });
-    assert.deepEqual(plan.subjects.map((s) => s.name), ['mine', 'dirty']);
-    assert.equal(info.length, 2);
-    assert.match(info[0], /older@0\.1\.0 was published from b{40}, not/);
-    assert.match(info[1], /silent@0\.1\.0 was published from an unknown commit/);
-    assert.equal(plan.problems.length, 1);
-    assert.match(plan.problems[0], /swapped@0\.1\.0.*not the file the registry lists/);
-    assert.deepEqual(warned.map((l) => l.replace('artify-attest: ', '')), ['yanked@0.1.0 is yanked; skipped', 'absent@0.1.0 is not in the registry; skipped']);
-    assert.ok(seen.every(([token, redirect]) => token === SECRET && redirect === 'manual'));
-    assert.throws(() => fileIn(Buffer.alloc(1024, 'z'), 'x'), /not a tar archive/);
+    await withEnv({ ...env, ARTIFY_TOKEN: SECRET }, async () => {
+      const first = await planned(ws, { ecosystem: 'cargo', packages: names.join(' '), fromPublished: 'true' });
+      const made = JSON.parse(fs.readFileSync(first.planFile, 'utf8'));
+      assert.deepEqual(made.subjects.map((s) => s.documents), names.map(() => []), 'nothing comes from the checkout');
+      const work = path.dirname(first.planFile);
+      const warned = [];
+      await downloadAll(made, { base: 'https://registry', token: SECRET, work }, { fetch, sleep: async () => {}, log: (l) => warned.push(l.replace('artify-attest: ', '')) });
+      assert.deepEqual(warned, ['yanked@0.1.0 is yanked; skipped', 'absent@0.1.0 is not in the registry; skipped']);
+      assert.ok(seen.every(([token, redirect]) => token === SECRET && redirect === 'manual'));
 
-    // The plan says which commit that is, and only when asked.
-    const { ws, cargoCrates, env } = fakeCargo(root, [{ name: 'acme-one', version: '0.1.0', dir: 'one' }]);
-    await withEnv(env, async () => {
-      const commitIn = async (inputs) => JSON.parse(fs.readFileSync((await planned(ws, { ecosystem: 'cargo', packages: 'acme-one', ...inputs }, { cargoCrates })).planFile, 'utf8')).commit;
-      assert.equal(await commitIn({ fromCheckout: 'true' }), head);
-      assert.equal(await commitIn({}), undefined);
+      // cargo answers for the crate it is pointed at; the generator writes beside it.
+      fs.writeFileSync(path.join(root, 'bin/cargo'), `#!${process.execPath}
+        const fs = require('fs'), path = require('path');
+        const [command, ...args] = process.argv.slice(2);
+        const manifest = args[args.indexOf('--manifest-path') + 1];
+        fs.appendFileSync(${JSON.stringify(path.join(root, 'published.log'))}, JSON.stringify({ command, args, cwd: process.cwd(), lock: fs.readFileSync(path.join(path.dirname(manifest), 'Cargo.lock'), 'utf8') }) + '\\n');
+        if (command === 'metadata') console.log(JSON.stringify({ packages: [{ manifest_path: manifest }] }));`);
+      const generator = path.join(root, 'bin/cargo-cyclonedx');
+      fs.writeFileSync(generator, `#!${process.execPath}
+        const fs = require('fs'), path = require('path');
+        if (JSON.stringify(process.env).includes(${JSON.stringify(SECRET)})) throw new Error('the generator has the token');
+        const dir = path.dirname(process.argv[process.argv.indexOf('--manifest-path') + 1]);
+        fs.writeFileSync(path.join(dir, process.argv[process.argv.indexOf('--override-filename') + 1] + '.json'), JSON.stringify({
+          bomFormat: 'CycloneDX', serialNumber: 'random', metadata: { timestamp: 'now', component: { name: 'mine', version: '0.1.0', 'bom-ref': 'path+file://' + dir + '#0.1.0' } },
+          components: [{ name: fs.readFileSync(path.join(dir, 'Cargo.lock'), 'utf8') }] }));`, { mode: 0o755 });
+      await generatePublished(made, { work, fetchTool: async () => generator });
+      assert.deepEqual(made.subjects.map((s) => s.name), ['mine']);
+      const bom = JSON.parse(fs.readFileSync(made.subjects[0].documents[0].file, 'utf8'));
+      assert.deepEqual(bom, { bomFormat: 'CycloneDX', metadata: { component: { name: 'mine', version: '0.1.0', 'bom-ref': 'path+file://#0.1.0' } }, components: [{ name: 'published' }] });
+      assert.equal(made.problems.length, 2);
+      assert.match(made.problems[0], /swapped@0\.1\.0.*not the file the registry lists/);
+      assert.match(made.problems[1], /bare@0\.1\.0.*published without a Cargo\.lock/);
+      const ran = fs.readFileSync(path.join(root, 'published.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.ok(ran.every((r) => r.lock === 'published' && r.cwd === fs.realpathSync(ws)), 'cargo reads the crate, with the configuration of the checkout');
+      assert.ok(ran.find((r) => r.command === 'fetch').args.includes('--locked'));
     });
-    await assert.rejects(planned(root, { fromCheckout: 'true' }), /published-from-checkout is for cargo/);
-    await assert.rejects(planned(root, { ecosystem: 'cargo', fromCheckout: 'yes' }), /must be 'true' or 'false'/);
-    await assert.rejects(planned(root, { ...VEX_ONLY, ecosystem: 'cargo', fromCheckout: 'true' }), /not about versions that documents name/);
+    // A dry run has no token, so it checks the checkout.
+    await withEnv(env, async () => {
+      const { cargoCrates } = fakeCargo(root, [{ name: 'mine', version: '0.1.0', dir: 'mine' }]);
+      const dry = await planned(ws, { ecosystem: 'cargo', packages: 'mine', fromPublished: 'true', dryRun: true }, { cargoCrates });
+      assert.deepEqual([dry.problems, dry.subjects[0].documents.length], [[], 1]);
+    });
+    await assert.rejects(planned(root, { fromPublished: 'true' }), /from-published-crate is for cargo/);
+    await assert.rejects(planned(root, { ecosystem: 'cargo', fromPublished: 'yes' }), /must be 'true' or 'false'/);
+    await assert.rejects(planned(root, { ...VEX_ONLY, ecosystem: 'cargo', fromPublished: 'true' }), /attaches SBOMs only.*sbom: false, vex-files/);
   },
   async 'an npm package without any dependency needs no lockfile, and one with a dependency does'() {
     const of = async (extra, lock = {}) => planned(write(sandbox(), { 'package.json': { name: '@acme/data', version: '0.1.0', devDependencies: { x: '1' }, ...extra }, ...lock }), {}, { log() {} });
